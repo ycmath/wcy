@@ -138,7 +138,13 @@ print(s.render())    # a WCY-2 document
 ```
 
 No line numbers and no `was=` appear anywhere in that program: both are
-computed. Rejections arrive as typed errors (`E_BAD_ANCHOR`, `E_NOT_OPEN`, …)
+computed. Why the kernel computes the relational layer instead of asking
+a model to learn it is an empirical question with an answer:
+[`papers/notes/surface_relational_boundary.md`](papers/notes/surface_relational_boundary.md)
+reports five independent training-and-prompting paths that all acquire
+the format's surface and none of its between-line laws (artifacts in
+[`experiments/boundary_note/`](experiments/boundary_note/)).
+Rejections arrive as typed errors (`E_BAD_ANCHOR`, `E_NOT_OPEN`, …)
 naming the offending op, so a generator can regenerate one op instead of a
 whole document. See SPEC.md §14; `ir_extract.py` recovers an intent sequence
 from an existing trace.

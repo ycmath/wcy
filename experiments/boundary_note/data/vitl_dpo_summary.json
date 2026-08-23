@@ -1,0 +1,275 @@
+{
+ "experiment": "verifier-in-the-loop expert iteration",
+ "model": "Qwen/Qwen2.5-3B-Instruct",
+ "rotation": "R2",
+ "seq": 2048,
+ "k": 6,
+ "n_prompts": 100,
+ "gold_seed": 716,
+ "rounds_completed": 3,
+ "stop_reason": "two consecutive rounds improved < +2%p",
+ "base_gate_notebook": 0.04,
+ "rounds": [
+  {
+   "round": 1,
+   "generated": 600,
+   "gate_only_pass": 46,
+   "task_sat_only_pass": 87,
+   "accepted": 18,
+   "accept_rate": 0.03,
+   "new_sft": 15,
+   "sft_total": 731,
+   "dpo": {
+    "ran": true,
+    "pairs": 11
+   },
+   "composition": {
+    "n_samples": 18,
+    "lines": {
+     "p10": 17,
+     "median": 20,
+     "p90": 24
+    },
+    "tags": {
+     "p10": 18,
+     "median": 21,
+     "p90": 24
+    },
+    "grounding": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.25
+    },
+    "with_conflict": 1.0,
+    "voids_median": 2
+   },
+   "collapse_flags": [],
+   "holdout_gate": 0.01,
+   "minutes": 19.9,
+   "sample_accepted": [
+    "~ schema superconductivity fields=onset_T,zero_R_T,diamagnetic_onset,reproducible,thermometer_calib,bulk_superconductivity lvl=1\n. onset_T=91.2K^C  zero_R_T=88.7K  from=home_rig_run2\n. onset_T=90.8K  zero_R_T=88.9K  from=home_rig_run2\n: resolve reproducible was=U now=T from=1,2 why=onset_within_0.4K_across_two_home_runs lvl=1\n> ship sample dest=Tohoku_lab reason=independent_verification\n. diamagnetic_onset!=observed above=82K from=5\n. resistance_transition=incomplete floor_T=80K from=5\n: ?instrument_limit hint=confirm_cryostat_floor_temperature conf_range=0.5..0.9\n. cryostat_floor=80K from=7\n: resolve instrument_limit was=U now=T from=7,9 why=Tohoku_rig_cannot_reach_below_80K\n. thermometer_calib!=verified range=below_85K from=5\n. onset_T!=90.8K from=3,6 note=tohoku_transport_shows_no_onset_above_82K\n: ?bulk_superconductivity hint=needs_calibrated_low_T_magnetometry_run conf_range=0.3..0.6\n! obstruction bulk_superconductivity from=6,10,12,13 note=instrument_floor_and_uncalibrated_thermometer_prevent_test_below_85K\n: resolve onset_T was=C now=T from=2,3,7,12 why=refutation_rests_on_run_with_incomplete_transition_at_80K_floor_while_two_home_runs_agree_within_0.4K",
+    "~ schema phillips_models  fields=modelA_forecast,modelB_forecast,actual_cpi,nairu,disinflation_model  lvl=1\n. modelA_forecast_q4_2023=2.6pct  from=research_unit\n. modelB_forecast_q4_2023=3.4pct_floor  from=research_unit\n. actual_cpi_q4_2023=np.nan  from=bls_release\n. unemployment_q4_2023=4.6pct  from=bls_release\n: ?disinflation_model  hint=compare_forecast_errors_against_q1_2024_print  conf_range=0.3..0.6\n. actual_cpi_q1_2024=3.5pct  from=bls_release\n. modelA_error_q4=1.1pct  from=2,4\n. modelB_error_q4=0.3pct  from=3,4\n. disinflation_model_candidate=modelA  from=8\n. disinflation_model_candidate=modelB  from=9,10\n: resolve disinflation_model  was=U  now=T  from=10,11  why=modelB_error_0.3pct_narrower_than_modelA_1.1pct\n> query  post2024_nairu_estimates  reason=staff_dispute_over_drift\n! nairu_estimate_api  status=partial  attempts=2\n: ?nairu  hint=needs_updated_labor_market_survey  conf_range=4.2..4.8\n. modelB_forecast_error_q1=0.1pct  from=6,3\n: modelB_tracking_error=0.1..0.3pct  from=8,13  conf=0.62\n! obstruction nairu  from=11,12  note=survey_data_incomplete_no_lifting_witness\n: committee_recommendation=retain_modelB_provisionally  conf=0.58  from=10,13",
+    "~ schema referent  fields=speaker,unfinished_slide,who_finished,submission  lvl=1\n. utter1=준호랑_태형이_카페에서_만남  from=source_line1\n: ?target_referent  hint=대명사_걔가_준호인지_태형인지  conf_range=0.3..0.7\n\n. utter2=그_사람이_파일을_잘못_보낸_것이었고_카페에서_고침  from=source_line3\n. utter2_referent_hint=발표자=태형  from=source_line3\n\n. presenter=태형  from=source_line2\n. slide_status_claim1=아직도_안_끝NetMessage^T  from=source_line1\n. slide_status_claim2=어제_카페에서_고침^T  from=source_line3\n\n. slide_status=미완료^T  from=4\n. slide_status=완료^F  from=9\n\n: ?slide_status  hint=최종_제출_여부_확인_필요  conf_range=0.2..0.6\n\n. utter3=dummyValue  from=source_line5\n: resolve target_referent  was=U  now=T  from=6,10  why=지시어_걔가_직전_화제인_태형을_가리킴_문맥상_발표자_지시_일치\n\n. submission_evidence=최종본_제출_완료  from=10\n: resolve slide_status  was=C  now=T  from=9,10,14  why=제출_증거가_완료_주장을_직접_확정하고_미완료_주장을_반증함\n\n: resolve who_finished  was=U  now=T  from=5,10  why=제출_행위자가_태형으로_특정됨\n: dialogue_summary=태형이_자료를_고쳐_제출완료함  conf=0.88  from=11,12,13"
+   ]
+  },
+  {
+   "round": 2,
+   "generated": 600,
+   "gate_only_pass": 73,
+   "task_sat_only_pass": 433,
+   "accepted": 59,
+   "accept_rate": 0.0983,
+   "new_sft": 37,
+   "sft_total": 768,
+   "dpo": {
+    "ran": true,
+    "pairs": 24
+   },
+   "composition": {
+    "n_samples": 59,
+    "lines": {
+     "p10": 14,
+     "median": 19,
+     "p90": 24
+    },
+    "tags": {
+     "p10": 15,
+     "median": 21,
+     "p90": 24
+    },
+    "grounding": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.25
+    },
+    "with_conflict": 1.0,
+    "voids_median": 2
+   },
+   "collapse_flags": [],
+   "holdout_gate": 0.03,
+   "minutes": 33.4,
+   "sample_accepted": [
+    "~ schema sheet_resistance  fields=sample_a_resistance,sample_b_resistance,kessler_dg_ratio,suspicious_batch_range,uniformity_confirmed  lvl=1\n. sample_a_resistance=single_run_850ohm_sq  from=probe_station_A\n. sample_b_resistance=1120ohm_sq  from=second_run_station_A\n: ?uniformity_confirmed  hint=need_reproducibility_test_between_sample_a_and_b  conf_range=0.3..0.7\n\n> ship  sample  go14  to  kessler_institute\n. shipment_label=go14  from=order_tracking_system\n. sample_a_resistance=850ohm_sq  from=probe_station_A\n. sample_b_resistance=1120ohm_sq  from=probe_station_A\n\n> request  sample_c  from_kessler_institute  batch=go14\n. sample_c_resistance=2400ohm_sq  from=kessler_institute_spectroscopy\n. sample_c_probe_resolution=50ohm_sq  from=kessler_institution_spec_sheet\n\n> request  kessler_dg_ratio  from=kessler_institute\n. kessler_dg_ratio_not_provided_by_spec  from=kessler_institute_spec_sheet\n\n: resolve uniformity_confirmed  was=U  now=F  from=2,3,5,6  why=discrepancy_between_sample_a_850ohm_and_sample_b_1120ohm_exceeds_50ohm_sq_range\n: suspect_reduction_uniformity  range=850..1120ohm_sq  from=2,3,7,9,10\n! obstruction reduction_uniformity  from=2,3,7,9,10  note=specimen_a_suspected_uniformity_confirmed_while_specimen_b_is_reproducible_but_wider_range_above_50ohm_sq_range_unresolved_no_raman_measure_to_confirm_full_uniformity\n\n: ?kessler_dg_ratio  hint=incomplete_raman_dataset_missing_band_position_at_1500cm_1  conf_range=0.1..0.4\n! obstruction kessler_dg_ratio  from=11,12  note=laser_masked_background_above_1500cm_1_prevents_band_measurement_full_uniformity_not_possible_to_confirm",
+    "~ schema cpi_forecast  fields=model_a_pred,model_b_pred,model_a_band,model_b_band,actual_print,ar2_performance,passed_neutral_test  lvl=1\n. model_a_pred=2.1pct  band=1.8..2.4pct  from=rail_1\n. model_b_pred=2.6pct  from=rail_2\n. actual_print=2.5pct  from=rail_3\n: ?ar2_performance  hint=compare_model_a_with_actual_print_only  conf_range=0.2..0.8\n> query  won_depreciation_series  target=november_print\n. won_depreciation_nov=1.197805\n. depo_price_rose=0.0388  change_pct=+3.6%\n. model_a_error=0.6pct\n. model_b_error=0.2pct\n: resolve ar2_performance  was=U  now=F  from=5,6,7  why=model_a_underweighted_import_pass_through\n: resolve passed_neutral_test  was=U  now=F  from=6,7,8  why=model_b_fit_tuned_on_sample_including_november_depreciation\n: ?model_b_signal  hint=cross-sample_validation_needed  conf_range=0.5..0.9\n: model_b_signal^C  from=rail_2,rail_4\n: ?ar2_retirement  hint=bench_still_required_for_longer_horizon  conf_range=0.4..0.7\n> schedule  january_print  reason=validate_model_a_ar2_performance_against_future_print\n! obstruction model_b_signal  from=rail_4,rail_9  note=signal_cannot_be_confirmed_with_single_out-of_sample_point\n! obstruction model_b_signal  from=rail_4,rail_10  note=won_depreciation_was_one_of_two_founding_cases_for_model_b\n! obstruction model_b_signal  from=rail_4,rail_11  note=single_out_of_sample_point_lacks_cross-sample_reliability\n: ?model_b_signal  hint=model_b_provenance  conf_range=0.3..0.6\n: model_b_signal^C  from=rail_2,rail_12  note=winchester_chain_not_yet_solidified\n: resolve model_b_signal  was=C  now=T  from=rail_12,rail_13  why=one_of_two_major_influences_on_actual_print_witnessed_by_model_b\n: resolve ar2_retirement  was=U  now=T  from=rail_14,15  why=model_a_ar2_now_obsolete_with_model_b_signal_verified\n: resolution_summary=confirmed_model_b_signal_from_two_cases_lifting_model_a_while_reconfirming_model_b_as_winner  lvl=2",
+    "~ schema social_anxiety  fields=LSAS_SR,bat,observer_scale,treatment_response,intake_routine  lvl=1\n. LSAS_SR_score=82pct  from=intake_session\n: ?treatment_response  hint=self_vs_behavioral_performance_only  conf_range=0.3..0.7\n. bat_completion_rate=1/1  from=2,4\n. heart_rate_basline=74bpm  from=2\n. heart_rate_change=78bpm  from=3\n. observer_scale=1/5  from=3\n. retest_score=79pct  from=1\n. retest_completion_rate=1/1  from=8\n. retest_observer_scale=1/5  from=9\n. intake_routine=perseverative_behavior_no_change  from=1,2,4,6,7\n. treatment_response!=observed_after_two_retests  from=10\n> rereview  target=session_4  reason=retest_score_stays_high_but_behavioral_performance_needs_verification\n! obstruction treatment_response  from=11,12,14  note=two_retest_scores_same_but_behavioral_performance_unverified_yet_cannot_cause_self_report_bias\n> consult  expert  fields=treatment_response  reason=expert_opinion_on_repeated_self_and_behavioral_discrepancy\n! obstruction treatment_response  from=17  note=expert_opinion_does_not_support_bias_across_two_sessions_no_new_independent_behavioral_data_available_to_confirm_or_refute_this_statement"
+   ]
+  },
+  {
+   "round": 3,
+   "generated": 600,
+   "gate_only_pass": 84,
+   "task_sat_only_pass": 426,
+   "accepted": 67,
+   "accept_rate": 0.1117,
+   "new_sft": 39,
+   "sft_total": 807,
+   "dpo": {
+    "ran": true,
+    "pairs": 20
+   },
+   "composition": {
+    "n_samples": 67,
+    "lines": {
+     "p10": 14,
+     "median": 19,
+     "p90": 21
+    },
+    "tags": {
+     "p10": 14,
+     "median": 19,
+     "p90": 22
+    },
+    "grounding": {
+     "p10": 0.0,
+     "median": 0.0,
+     "p90": 0.1
+    },
+    "with_conflict": 1.0,
+    "voids_median": 2
+   },
+   "collapse_flags": [],
+   "holdout_gate": 0.01,
+   "minutes": 34.3,
+   "sample_accepted": [
+    "# schema LSAS-SR,BAT,OBSTACLE,INTERVIEW,SOCIAL_ANXIETY,DISSOCIATION,RESOLUTION,OBSTACLE\n~ schema lsas_sr,bat,obstacle,interview,social_anxiety,dissociation,resolution,obstacle from=source\n. lsas_sr_score=82pct  range=severe_cutoff_60pct_high from=intake_form\n. interview_statement=panic_confronted_by_strangers_awkward  from=intake_form\n. bat_completed=5min_task_fulfilled  from=batsheet1\n. bat_rhytm_change=minor_78bpm_above_74base  from=batsheet1\n. observer_appraisal=low_score_1of5  from=batsheet1\n. retest_lsas_sr=79pct_severe_range  from=retest_form\n. retest_bat_performance=fifty_minutes_complete  from=retest_form\n. retest_observer_appraisal=low_score_1of5  from=retest_form\n. self_report_behavior_discrepancy=true  from=intake_form,retest_form\n: ?lsas_sr_value  hint=confirm_single_independent_score  conf_range=0.3..0.7\n> query  ratification_study  target=lsas_sr_reliability  attempts=2\n! lsas_sr_reliability  status=insufficient_lifting_witness  from=1,3,7\n! obstruction lsas_sr_value  from=8,9,11  note=single_readings_no_witness_causal_correlation_unproven\n: resolution social_anxiety  was=U  now=F  from=5,10,13,14  why=rathat_lsas_sr_82pct_is_single_readings_with_no_lifting_witness_unproven\n: resolution lsas_sr_discrepancy  was=U  now=T  from=15,16  why=self_report_behavior_discrepancy_stated_twice_self_reports_higher_and_observable_bat_low_rhythm_no_lifting_witness_to_confirm_causal_link\n: resolution lsas_sr_discrepancy  was=F  now=T  from=15,17  why=rathat_lsas_sr_82pct_is_single_readings_with_no_lifting_witness_unproven",
+    "~ schema story  fields=mother_suggestion,baby_age,flood_year,damaged_tiles,cure_gnome,sibling_disappeared  lvl=1\n. mother_suggest_bark_tree  from=intake_text1\n. father_no_reply_no_cardiogram  from=intake_text1\n. grandmother_insists_damaging_roof  from=intake_text1\n: ?baby_age  hint=father_no_reply_no_cardiogram  conf_range=0.3..0.7\n\n. uncle_cured_by_gnome  from=intake_text3\n. tree_is_trunk_of_siblings_ancestral_gnome  from=intake_text3\n: resolve baby_age  was=U  now=T  from=intake_text2,intake_text4  why=uncle_refered_to_grandparent_as_curing_sibling\n: ?sibling_disappeared  hint=father_no_reply_no_cardiogram  conf_range=0.2..0.5\n\n> query village_memories  reason=sibling_disappeared\n. village_memory_missing_sibling  from=6\n\n. tree_stands_next_day  from=intake_text2\n. tiles_well_roof_now  from=intake_text5\n: resolve sibling_disappeared  was=U  now=F  from=7  why=village_memory_cannot_confirm_disappearance_of_living_sibling\n\n> query village_memories  reason=damaged_tiles\n. village_memories_conflict_on_damage  from=8,11\n\n! obstruction sibling_disappeared  from=9,12  note=no_lifting_witnesses_yet_no_independent_lineage_traceable\n! obstruction tree_cured_by_gnome  from=13,15  note=one_sentence_claim_no_evidence_lane_visible\n! obstruction narrative_causation_chain_complete  from=16  note=three_outgoing_arcs_one_obstructed_no_convergent_inference_remaining",
+    "~ schema employment_forecast  fields=january_forecast,june_forecast,participation,gdp_growth,han_jiwook_argument,park_sejun_argument,july_release_date,revised_participation,unemployment_april_release\n. january_forecast=3.1pct  from=kdi_phillips_model\n. june_forecast=2.7pct  from=bok_okuns_law\n. han_jiwook_argument=rising_participation_rate_pushes_unemployment_higher  from=hanjaewook_note\n. park_sejun_argument=participation_declined_slightly_in_february  from=statistics_korea_initial_note\n. bok_forecast_accuracy=3.0pct  from=april_10_release\n. revised_participation=+0.1pct  from=june_forecast\n: ?unemployment_april_release  hint=await_april_release_for_causal_evidence  conf_range=0.3..0.7\n> query  boj  data=unemployment_april_release\n! unemployment_april_release  status=no_release_yet  from=3,5\n! obstruction unemployment_april_release  from=8,9  note=release_not_yet_public\n: resolution unemployment_april_release  was=C  now=F  from=10,11,12  why=unreleased_no_direct_causal_evidence"
+   ]
+  }
+ ],
+ "vram_log": [
+  {
+   "round": 0,
+   "phase": "weights",
+   "peak_gb": 2.87,
+   "resident_after_gb": 1.91
+  },
+  {
+   "round": 0,
+   "phase": "base_eval",
+   "peak_gb": 3.31,
+   "resident_after_gb": 1.92
+  },
+  {
+   "round": 1,
+   "phase": "sampler_ready",
+   "peak_gb": 4.29,
+   "resident_after_gb": 3.85
+  },
+  {
+   "round": 1,
+   "phase": "sampling",
+   "peak_gb": 5.24,
+   "resident_after_gb": 3.85
+  },
+  {
+   "round": 1,
+   "phase": "sft",
+   "peak_gb": 11.24,
+   "resident_after_gb": 6.47
+  },
+  {
+   "round": 1,
+   "phase": "dpo",
+   "peak_gb": 12.8,
+   "resident_after_gb": 6.53
+  },
+  {
+   "round": 1,
+   "phase": "eval",
+   "peak_gb": 9.83,
+   "resident_after_gb": 6.53
+  },
+  {
+   "round": 2,
+   "phase": "sampler_ready",
+   "peak_gb": 13.91,
+   "resident_after_gb": 8.56
+  },
+  {
+   "round": 2,
+   "phase": "sampling",
+   "peak_gb": 10.87,
+   "resident_after_gb": 7.22
+  },
+  {
+   "round": 2,
+   "phase": "sft",
+   "peak_gb": 14.6,
+   "resident_after_gb": 9.83
+  },
+  {
+   "round": 2,
+   "phase": "dpo",
+   "peak_gb": 14.31,
+   "resident_after_gb": 8.38
+  },
+  {
+   "round": 2,
+   "phase": "eval",
+   "peak_gb": 11.68,
+   "resident_after_gb": 8.38
+  },
+  {
+   "round": 3,
+   "phase": "sampler_ready",
+   "peak_gb": 15.76,
+   "resident_after_gb": 10.99
+  },
+  {
+   "round": 3,
+   "phase": "sampling",
+   "peak_gb": 12.97,
+   "resident_after_gb": 9.53
+  },
+  {
+   "round": 3,
+   "phase": "sft",
+   "peak_gb": 16.92,
+   "resident_after_gb": 12.15
+  },
+  {
+   "round": 3,
+   "phase": "dpo",
+   "peak_gb": 16.62,
+   "resident_after_gb": 10.69
+  },
+  {
+   "round": 3,
+   "phase": "eval",
+   "peak_gb": 14.0,
+   "resident_after_gb": 10.69
+  },
+  {
+   "round": 99,
+   "phase": "sampler",
+   "peak_gb": 18.08,
+   "resident_after_gb": 13.31
+  },
+  {
+   "round": 99,
+   "phase": "sampling",
+   "peak_gb": 15.22,
+   "resident_after_gb": 11.85
+  },
+  {
+   "round": 99,
+   "phase": "sft",
+   "peak_gb": 19.24,
+   "resident_after_gb": 14.47
+  },
+  {
+   "round": 99,
+   "phase": "dpo",
+   "peak_gb": 19.42,
+   "resident_after_gb": 13.02
+  },
+  {
+   "round": 99,
+   "phase": "eval",
+   "peak_gb": 16.32,
+   "resident_after_gb": 13.02
+  }
+ ],
+ "note": "notebook gate numbers drive the loop and the stop rules only; reported results come from local deterministic scoring"
+}

@@ -1,5 +1,20 @@
 # Changelog
 
+## v2.1.1 — Boundary note (2026-08)
+
+Added:
+- `papers/notes/surface_relational_boundary.md` — an experimental note:
+  five independent training-and-prompting paths (few-shot, SFT on two
+  rotations, verifier-filtered self-training, preference optimization)
+  all acquire the format's within-line surface and none of its
+  between-line relational laws, under deterministic gate scoring; the
+  authoring kernel removes the same relational classes by construction.
+- `experiments/boundary_note/` — pre-registered designs, per-experiment
+  reports, per-arm raw outputs, and the deterministic scoring code
+  behind the note, with a README mapping each of the note's claims to
+  its artifact and flagging the interpretation traps (per-axis n,
+  unmeasured operators, non-poolable baselines).
+
 ## v2.1 — Authoring kernel (2026-08)
 
 The format is unchanged. v2.1 adds an optional authoring layer that produces

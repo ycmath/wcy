@@ -1,0 +1,31 @@
+{
+ "model": "Qwen/Qwen2.5-3B-Instruct",
+ "seq": 2048,
+ "samples_per_item": 5,
+ "rotation": "R2",
+ "holdout": [
+  "mathematics",
+  "web_chat"
+ ],
+ "n_train_examples": 716,
+ "by_task": {
+  "T-GEN": 80,
+  "T-ANN": 80,
+  "T-INL": 80,
+  "T-SID": 80,
+  "T-VIOL": 80,
+  "T-FIX": 183,
+  "T-RES": 64,
+  "T-OBST": 59,
+  "T-MRG": 10
+ },
+ "base_gate_notebook": 0.03,
+ "ft_gate_notebook": 0.02,
+ "delta_pp": -1.0,
+ "winning_attempt": "B",
+ "attempts": [
+  "A(lr1e-4,3ep)",
+  "B(lr2e-4,5ep)"
+ ],
+ "note": "notebook gate numbers are for the retry decision only; authoritative scoring is the local deterministic harness"
+}
