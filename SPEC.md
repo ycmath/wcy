@@ -320,6 +320,103 @@ https://github.com/ycmath/dual-rail-carrier-program):
 
 ---
 
+## 14. Authoring kernel (informative)
+
+This section is **informative**. It describes an optional authoring layer
+(`wcy_author.py`) that produces conforming WCY-2 documents; it adds no
+requirement to the format, and a document authored any other way is neither
+better nor worse formed for it.
+
+### 14.1 Motivation
+
+The v2 semantic layer splits cleanly into two kinds of constraint:
+
+- **within a line** — grammar, slots, rails, confidence: local, and readable
+  off the line itself;
+- **between lines** — `was=` naming the state an atom actually held, `from=`
+  pointing at real earlier evidence, every conflict closed, a merged block
+  agreeing with the merge kernel.
+
+The second kind is where hand-authored and machine-authored documents fail,
+and the failures are not detectable by inspecting any single line. The
+authoring kernel removes that class by refusing to let the author express it:
+
+> **The author states intent and meaning; the kernel computes the relations.**
+
+### 14.2 Intent IR
+
+The author emits ops. Op types correspond one-to-one with the families of the
+semantic layer, so annotation is native to authoring rather than recovered
+afterwards.
+
+| op | field summary | computed by the kernel |
+|---|---|---|
+| `observe` | tag, value, rail_hint?, source | rail state; refuses an ungrounded ^F/^C |
+| `infer` | tag, value, evidence[], conf?, rail_hint? | anchor existence and priority |
+| `act` | verb, params, reason | anchor issue |
+| `query` | tag, hint, conf_range? | void registration |
+| `resolve` | tag, to ∈ {T,F}, evidence[], why, lvl? | **`was=`**, and that the atom is open |
+| `obstruct` | tag, evidence[], note | void/conflict discharge |
+| `retract` | tag, value, evidence[] | refuting rail (there is no deletion op) |
+| `schema_extend` | name, fields[] | conservativity of the extension |
+| `merge` | doc_a, doc_b | the railwise join, via the merge kernel |
+
+Two things the author never writes:
+
+- **line numbers.** Citations are anchors the kernel issues (`#o1`, `#i2`,
+  `#r1`, …), compiled to line numbers only at render time. An off-by-one
+  citation is therefore not expressible.
+- **`was=`.** A resolution states where the atom lands and why; the kernel
+  computes where it came from. `was=` is accepted against any of the readings
+  §7.1 and §8 leave open — level-indexed or joined, with or without the
+  resolution's own cited evidence excluded — and the kernel writes one that is
+  genuinely unresolved.
+
+`close()` discharges the closure obligations: a conflict raised and never
+settled, or a query asked and never answered, refuses to close and names the
+tag. What is otherwise an after-the-fact audit becomes a conversational
+obligation at authoring time.
+
+### 14.3 Typed errors
+
+| error | corresponds to | meaning |
+|---|---|---|
+| `E_UNGROUNDED` | rail grounding | a refuting/conflicting rail with nothing behind it |
+| `E_BAD_ANCHOR` | provenance (lexical) | anchor absent, or not prior to the citing op |
+| `E_NOT_OPEN` | resolution integrity | resolving an atom already settled under every reading |
+| `E_OPEN_CON` | conflict discipline | closing with an unsettled conflict |
+| `E_OPEN_VOID` | query discipline | closing with an unanswered query |
+| `E_NONCONSERVATIVE` | schema evolution | a change that would invalidate existing documents |
+| `E_BAD_OP` | — | malformed IR (unknown op, missing field, bad domain) |
+
+Grammar, deletion and merge-replay have no error code because they are not
+expressible: the renderer emits the grammar, the IR has no deletion op, and
+merges are delegated to the merge kernel.
+
+The kernel supplies a **defining anchor automatically** when an op names a tag
+whose defining op it can identify — which op introduced a tag is a fact about
+the state lattice, and therefore the kernel's side of the split rather than
+something the author should be expected to track. `E_BAD_ANCHOR` is reserved
+for existence and priority violations.
+
+### 14.4 Semantic provenance is out of scope
+
+An anchor that exists, is prior, and does not actually support the claim is
+**not** a kernel error. The kernel guarantees that citations are structurally
+sound, never that they are evidentially apt; that judgement stays with a
+reviewer. Likewise the kernel says nothing about whether a document is
+substantive — it guarantees relations, not worth.
+
+### 14.5 Conformance
+
+A document rendered from a session in which every `apply` and the final
+`close` succeeded is a conforming WCY-2 document. The reference implementation
+keeps the mechanical checks as a regression suite rather than relying on the
+argument: rendering must satisfy them vacuously, and any failure is a kernel
+defect.
+
+---
+
 ## Appendix A. Line grammar (v1-inherited, informative)
 
 ```

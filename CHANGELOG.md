@@ -1,5 +1,41 @@
 # Changelog
 
+## v2.1 — Authoring kernel (2026-08)
+
+The format is unchanged. v2.1 adds an optional authoring layer that produces
+conforming WCY-2 documents, and the mechanical checks it must satisfy.
+
+Added:
+- `wcy_author.py` — authoring kernel. The author emits an intent sequence
+  (nine op types, matching the semantic families) and the kernel computes the
+  relational layer: it derives `was=` from its own state lattice, issues
+  anchors and compiles them to line numbers at render time, delegates merges
+  to the verified merge kernel, and discharges closure obligations at
+  `close()`. Rejections are typed (`E_UNGROUNDED`, `E_BAD_ANCHOR`,
+  `E_NOT_OPEN`, `E_OPEN_CON`, `E_OPEN_VOID`, `E_NONCONSERVATIVE`,
+  `E_BAD_OP`) and name the offending op, so a generator can regenerate one op
+  rather than a whole document.
+
+  Two error classes are removed by construction rather than by checking: the
+  author cannot write a line number, so a citation cannot be off by one, and
+  the IR has no deletion op, so a retraction is always a refuting rail.
+- `ir_extract.py` — recovers an intent sequence from an existing trace, for
+  round-tripping a corpus through the kernel.
+- `SPEC.md` §14 — the authoring kernel, informative. It adds no requirement to
+  the format; a document authored any other way is equally well formed.
+- `tests/test_authoring.py` — round-trip over the v2 corpus, a randomised
+  authoring sweep checked against the mechanical gates, and one case per typed
+  error.
+
+Notes:
+- Semantic provenance stays out of scope. The kernel guarantees that a
+  citation exists and is prior, never that it actually supports the claim;
+  that judgement remains a reviewer's. It likewise guarantees relations, not
+  whether a document is worth having.
+- The kernel is stricter than the corpus in one place: re-resolving an atom
+  that is already settled under every reading raises `E_NOT_OPEN`. Two traces
+  in the v2 corpus do this.
+
 ## v2.0 — WCY-2 (2026-08)
 
 The surface syntax of v1 is unchanged; v2 adds a theorem-backed semantic

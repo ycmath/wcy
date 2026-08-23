@@ -116,6 +116,33 @@ merged:    . allergy=penicillin^C  from=A1,B1     ← conflict is a value
 Nothing was overwritten, nothing was lost, and the single `resolve` line
 is the entire audit obligation for this exchange.
 
+## Authoring (optional)
+
+`wcy_author.py` writes conforming documents from an intent sequence. You state
+what you observed, asked and concluded; the kernel computes `was=`, compiles
+citations into line numbers, and refuses to close on an unsettled conflict or
+an unanswered question.
+
+```python
+from wcy_author import Session
+s = Session()
+o1 = s.apply({"op": "observe", "tag": "test_result", "value": "fail",
+              "source": "ci_log"})
+s.apply({"op": "query", "tag": "cause", "hint": "needs_stack_trace"})
+o2 = s.apply({"op": "observe", "tag": "cause", "value": "pool_exhausted",
+              "rail_hint": "C", "evidence": [o1]})
+s.apply({"op": "resolve", "tag": "cause", "to": "T", "evidence": [o1, o2],
+         "why": "pool_exhaustion_explains_the_failure"})
+s.close()            # raises E_OPEN_CON / E_OPEN_VOID if anything is unsettled
+print(s.render())    # a WCY-2 document
+```
+
+No line numbers and no `was=` appear anywhere in that program: both are
+computed. Rejections arrive as typed errors (`E_BAD_ANCHOR`, `E_NOT_OPEN`, …)
+naming the offending op, so a generator can regenerate one op instead of a
+whole document. See SPEC.md §14; `ir_extract.py` recovers an intent sequence
+from an existing trace.
+
 ## Repository contents
 
 ```
@@ -126,6 +153,9 @@ SPEC.md                         The WCY-2 specification (v0.1 draft):
 wcy_parser.py                   Reference parser v2 (v1-compatible)
 wcy_merge.py                    Merge / JSON embed & project / law mirror
 wcy_eval.py                     3-axis evaluation (v1)
+wcy_author.py                   Authoring kernel: intent IR -> document,
+                                computes was=/citations, typed errors
+ir_extract.py                   Recover an intent sequence from a trace
 lean/wcymerge/                  Kernel-checked merge laws: 10 theorems,
                                 all axiom-free (Lean 4, core only)
 tests/                          v1-compat + v2 semantics test suite
