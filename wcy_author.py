@@ -5286,16 +5286,16 @@ class Session(metaclass=_FinalKernelMeta):
                     if pre_joined_sim[rtag].rail == "C":
                         new_con_first.setdefault(rtag, neg_i)
 
-        merge_op_idx = len(self._ops)
+        op_idx = len(self._ops)
         new_joined: dict[str, Atom] = dict(pre_joined_sim)
         merged_atoms = [(tag, rail, self._safe_atom(rail)) for tag, rail in merged_tags]
         for tag, rail, inc_m in merged_atoms:
             new_joined[tag] = merge(new_joined.get(tag, UNK), inc_m)
             new_per_level[(tag, 1)] = merge(new_per_level.get((tag, 1), UNK), inc_m)
-            new_tag_seen.setdefault(tag, merge_op_idx)
-            new_events.append((merge_op_idx, tag, 1, rail, "accrue"))
+            new_tag_seen.setdefault(tag, op_idx)
+            new_events.append((op_idx, tag, 1, rail, "accrue"))
             if rail == "C" or new_joined[tag].rail == "C":
-                new_con_first.setdefault(tag, merge_op_idx)
+                new_con_first.setdefault(tag, op_idx)
 
         merge_start = 1 + _count_lines(candidate_sections[0]) + _count_lines(candidate_sections[1])
         next_surf_m = merge_start + _count_lines(candidate_sections[2])
@@ -6477,8 +6477,9 @@ class Session(metaclass=_FinalKernelMeta):
             _check_bounded_int(resolved_merge_ln, "merge line_num", len(self._ops))
             e = _Emitted(kind=kind, anchor=anchor, fields=frozen_f, lvl=lvl, line_num=resolved_merge_ln)
             self._temp_anchor_lines[anchor] = resolved_merge_ln
+        op_idx = len(self._ops)
         self._counters[kind] = next_n
-        self._anchors[anchor] = len(self._ops)
+        self._anchors[anchor] = op_idx
         self._ops.append(e)
         return e
 
@@ -6507,14 +6508,15 @@ class Session(metaclass=_FinalKernelMeta):
 
     def _accrue(self, tag: str, rail: str, lvl: int) -> None:
         """Lattice update, matching gates.state_before exactly."""
-        self._tag_seen.setdefault(tag, len(self._ops) - 1)
-        self._events.append((len(self._ops) - 1, tag, lvl, rail, "accrue"))
+        op_idx = len(self._ops) - 1
+        self._tag_seen.setdefault(tag, op_idx)
+        self._events.append((op_idx, tag, lvl, rail, "accrue"))
         incoming = atom_for_rail(rail)
         self._joined[tag] = merge(self._joined.get(tag, UNK), incoming)
         key = (tag, lvl)
         self._per_level[key] = merge(self._per_level.get(key, UNK), incoming)
         if self._joined[tag].rail == "C":
-            self._con_first.setdefault(tag, len(self._ops) - 1)
+            self._con_first.setdefault(tag, op_idx)
 
     # ── render ─────────────────────────────────────────────────────────────
 
