@@ -25,7 +25,8 @@ sys.path.insert(0, str(ROOT))
 
 import ir_extract  # noqa: E402
 from wcy_author import (  # noqa: E402
-    E_BAD_ANCHOR, E_BAD_OP, E_NONCONSERVATIVE, E_NOT_OPEN, E_OPEN_CON,
+    E_BAD_ANCHOR, E_BAD_OP, E_NONCONSERVATIVE, E_NOT_OPEN, E_NULL_VALUE,
+    E_OPEN_CON,
     E_OPEN_VOID, E_UNGROUNDED, ERROR_CODES, KernelError, Session,
 )
 from wcy_merge import UNK, atom_for_rail, merge  # noqa: E402
@@ -241,10 +242,13 @@ def test_errors() -> list[tuple[str, bool, str]]:
     def bad_op():
         Session().apply({"op": "teleport", "tag": "x"})
 
+    def null_value():
+        Session().apply({"op": "observe", "tag": "x", "value": "none", "source": "s"})
+
     cases = [(E_UNGROUNDED, ungrounded), (E_BAD_ANCHOR, bad_anchor),
              (E_NOT_OPEN, not_open), (E_OPEN_CON, open_con),
              (E_OPEN_VOID, open_void), (E_NONCONSERVATIVE, nonconservative),
-             (E_BAD_OP, bad_op)]
+             (E_BAD_OP, bad_op), (E_NULL_VALUE, null_value)]
     return [(code, *expect(code, fn)) for code, fn in cases]
 
 
