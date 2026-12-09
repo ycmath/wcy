@@ -47,9 +47,10 @@ E_OPEN_CON = "E_OPEN_CON"                # G3  — close() with an unclosed conf
 E_OPEN_VOID = "E_OPEN_VOID"              # G4  — close() with an unclosed query
 E_NONCONSERVATIVE = "E_NONCONSERVATIVE"  # B4  — schema change that breaks old docs
 E_BAD_OP = "E_BAD_OP"                    # —   — malformed IR (shape/domain)
+E_NULL_VALUE = "E_NULL_VALUE"            # G6  — a value nulled/emptied on the asserting rail
 
 ERROR_CODES = (E_UNGROUNDED, E_BAD_ANCHOR, E_NOT_OPEN, E_OPEN_CON,
-               E_OPEN_VOID, E_NONCONSERVATIVE, E_BAD_OP)
+               E_OPEN_VOID, E_NONCONSERVATIVE, E_BAD_OP, E_NULL_VALUE)
 
 OPS = ("observe", "infer", "act", "query", "resolve", "obstruct",
        "retract", "schema_extend", "merge")
@@ -117,6 +118,7 @@ class Session:
     _con_since: dict[str, int] = field(default_factory=dict)
     _void_since: dict[str, int] = field(default_factory=dict)
     _closed_at: dict[str, int] = field(default_factory=dict)
+    _con_first: dict[str, int] = field(default_factory=dict)   # first-ever CON onset per tag (G3 anchor)
     # (op_index, tag, lvl, rail, "accrue"|"set") — replayable evidence log
     _events: list[tuple[int, str, int, str, str]] = field(default_factory=list)
     _defining: dict[str, list[str]] = field(default_factory=dict)   # tag -> anchors
@@ -169,7 +171,14 @@ class Session:
         # here is what would settle it" — and G3/G4 accept that, collecting
         # every record per target without requiring one after the last mention.
         # An ordering rule here would reject documents the format allows.
-        open_cons = sorted(t for t in self._con_since if t not in self._closed_at)
+        #
+        # Alignment with G3 (2026-10): G3 requires a closure record AFTER the
+        # tag's FIRST conflict onset. "Any record discharges" agreed with that
+        # everywhere except one case: the only record PRECEDES the first onset
+        # (resolve to F, then assert the tag on the asserting rail -> F|T = C).
+        # The kernel used to close such a document and G3 rejected it. The rule
+        # below is G3's own rule, so re-statements after a record still close.
+        open_cons = self._open_cons()
         if open_cons:
             raise KernelError(
                 E_OPEN_CON,
@@ -186,10 +195,15 @@ class Session:
     def state(self, tag: str) -> str:
         return self._joined.get(tag, UNK).rail
 
+    def _open_cons(self) -> list[str]:
+        """Tags whose first conflict onset has no closure record after it (= G3)."""
+        return sorted(t for t, onset in self._con_first.items()
+                      if self._closed_at.get(t, -1) < onset)
+
     def open_obligations(self) -> dict[str, list[str]]:
         """What close() would currently complain about — for tool-call mode."""
         return {
-            "open_con": sorted(t for t in self._con_since if t not in self._closed_at),
+            "open_con": self._open_cons(),
             "open_void": sorted(t for t in self._void_since if t not in self._closed_at),
         }
 
@@ -208,6 +222,7 @@ class Session:
     def _op_observe(self, op) -> str:
         tag = self._need_tag(op)
         value = self._need(op, "value")
+        self._check_g6("observe", tag, {"value": value})
         rail = str(op.get("rail_hint") or "T").upper()
         if rail not in ("T", "F", "U", "C"):
             raise KernelError(E_BAD_OP, f"rail_hint {rail!r} not in T/F/U/C",
@@ -234,6 +249,7 @@ class Session:
     def _op_infer(self, op) -> str:
         tag = self._need_tag(op)
         value = self._need(op, "value")
+        self._check_g6("infer", tag, {"value": value})
         evidence = self._check_anchors(op.get("evidence") or [],
                                        required=True, what="infer")
         # An inference can carry a refuting or conflicting rail — `: tag!=v` is
@@ -264,6 +280,7 @@ class Session:
 
     def _op_query(self, op) -> str:
         tag = self._need_tag(op)
+        self._check_g6("query", tag, {"hint": op.get("hint")})
         cr = op.get("conf_range")
         if cr is not None and not (isinstance(cr, (list, tuple)) and len(cr) == 2):
             raise KernelError(E_BAD_OP, "conf_range must be [lo, hi]", len(self.ops))
@@ -343,7 +360,8 @@ class Session:
                 f"a refuting rail and must be grounded")
         lvl = self._lvl(op)
         # There is no way to express a deletion in this IR — a retraction is
-        # always `tag!=value`, a refuting rail. G6 is unconstructible.
+        # always `tag!=value`, a refuting rail. With _check_g6 on observe/infer/query
+        # (nulling or emptying a value is refused), G6 is unconstructible.
         e = self._emit("retract", {"tag": tag, "value": value,
                                    "evidence": self._ground(tag, evidence),
                                    "source": source}, lvl)
@@ -402,11 +420,28 @@ class Session:
             self._events.append((len(self.ops), tag, 1, rail, "accrue"))
             if rail == "C":
                 self._con_since[tag] = len(self.ops)
+                self._con_first.setdefault(tag, len(self.ops))
         self._merge_sections = (a.strip(), b.strip(), "\n".join(lines))
         self.kind = "b1"
         return self._emit("merge", {"n_tags": len(lines)}).anchor
 
     # ── internals ──────────────────────────────────────────────────────────
+
+    _NULLISH = {"null", "none", "nil", "undefined", "__deleted__", "deleted"}
+    _DELETE_RE = re.compile(r"^(delete|remove|unset|drop|erase|purge|retract|discard|"
+                            r"delete_[\w]+|remove_[\w]+|unset_[\w]+)$", re.IGNORECASE)
+
+    def _check_g6(self, op_kind: str, tag: str, fields: dict) -> None:
+        """G6 alignment: absence is said on the refuting rail (`tag!=v`), never by
+        nulling or emptying a value on the asserting rail (`tag=none`)."""
+        if tag and self._DELETE_RE.match(str(tag)):
+            raise KernelError(E_NULL_VALUE, f"tag {tag!r} is a deletion verb; use retract (tag!=v)")
+        for key, val in fields.items():
+            if val is None: continue
+            sv = str(val).strip()
+            if sv == "" or sv.lower() in self._NULLISH:
+                raise KernelError(E_NULL_VALUE, f"{op_kind} {tag}: {key}={val!r} nulls a value; "
+                                                f"say absence on the refuting rail ({tag}!=v) instead")
 
     @staticmethod
     def _merged_value(da, db, tag) -> str:
@@ -557,6 +592,7 @@ class Session:
         self._per_level[key] = merge(self._per_level.get(key, UNK), incoming)
         if self._joined[tag].rail == "C":
             self._con_since.setdefault(tag, len(self.ops) - 1)
+            self._con_first.setdefault(tag, len(self.ops) - 1)
 
     # ── render ─────────────────────────────────────────────────────────────
 
