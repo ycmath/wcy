@@ -49,7 +49,7 @@ from wcy_merge import (  # type: ignore  # noqa: E402
 )
 from wcy_parser import PHASE_MARKERS, WCYLine, WCYRecord, WCYSlot, _parse_line, _parse_record, flatten, parse_wcy, validate as validate_wcy  # type: ignore  # noqa: E402
 
-__version__ = "2.1.2"
+__version__ = "2.2.0"
 
 
 # ── typed errors (SPEC.md §14) ──────────────────────────────────────────────────
@@ -183,6 +183,16 @@ def _strip_cf_only(s: str) -> str:
     return "".join(ch for ch in s if unicodedata.category(ch) != "Cf")
 
 
+def _strip_cf_ws(s: str) -> str:
+    """Strip Unicode `Cf` format characters and outer whitespace for special-token prefix checks."""
+    return s.strip() if s.isascii() else _strip_cf_only(s).strip()
+
+
+def _strip_cf_lstrip(s: str) -> str:
+    """Strip Unicode `Cf` format characters and leading whitespace, preserving trailing intra-token whitespace."""
+    return s.lstrip() if s.isascii() else _strip_cf_only(s).lstrip()
+
+
 def find_from_token_spans(raw_ln: str) -> list[tuple[int, int, str]]:
     """Locate exact `(start, end, payload)` character spans of genuine `from=` tokens in `raw_ln`,
     matching `wcy_parser._parse_line` + `_parse_slots` / `normalize_cf_void_lines` (unquoted `' '` and `'|'` boundaries only)."""
@@ -218,7 +228,7 @@ def find_from_token_spans(raw_ln: str) -> list[tuple[int, int, str]]:
                 te -= 1
             if te - ts >= 5:
                 tok_slice = raw_ln[ts:te]
-                tok_s = tok_slice if tok_slice.isascii() else _strip_cf_only(tok_slice)
+                tok_s = _strip_cf_ws(tok_slice)
                 if tok_s.startswith("from="):
                     eq_i = raw_ln.find("=", ts, te)
                     spans.append((ts, te, raw_ln[eq_i + 1 : te]))
@@ -266,7 +276,7 @@ def strip_from_clauses(raw_ln: str, strip_slot_keys: bool = False) -> str:
             while te > ts and raw_ln[te - 1].isspace():
                 te -= 1
             tok = raw_ln[ts:te]
-            tok_s = tok if tok.isascii() else _strip_cf_only(tok)
+            tok_s = _strip_cf_ws(tok)
             if tok_s.startswith("from=") or re.match(r"^lvl\s*=\s*", tok_s) or _PARSER_BACKREF_TOK_RE.match(tok_s):
                 edits.append((ts, te, " "))
             elif strip_slot_keys and _VOID_SLOT_TOK_RE.match(tok_s):
@@ -376,7 +386,7 @@ def _raw_slot_tokens(line: WCYLine) -> list[str]:
     toks_all = _raw_unquoted_tokens(line)
     if line.raw.isascii():
         return [t for t in toks_all if not t.startswith(("from=", "conf_range=", "conf="))]
-    norm_toks = [t for t in toks_all if not _strip_cf_only(t).startswith(("from=", "conf_range=", "conf="))]
+    norm_toks = [t for t in toks_all if not _strip_cf_ws(t).startswith(("from=", "conf_range=", "conf="))]
     if len(norm_toks) == len(line.slots):
         return norm_toks
     return [t for t in toks_all if not t.startswith(("from=", "conf_range=", "conf="))]
@@ -415,16 +425,15 @@ def _raw_untrimmed_tokens(line: WCYLine) -> list[str]:
 
 
 def _raw_conf_tokens(line: WCYLine) -> list[tuple[str, str]]:
-    """Extract `(key, raw_value)` for parser-consumed `conf=` and `conf_range=` tokens,
+    """Extract `(key, raw_value)` for parser-consumed and whitespace-split `conf=` / `conf_range=` tokens,
     preserving intra-token whitespace/Cf characters so only genuinely bare `conf=` / `conf_range=`
     (zero characters after `=`) has `raw_value == ''`."""
     out: list[tuple[str, str]] = []
     for tok in _raw_untrimmed_tokens(line):
-        tok_s = tok if tok.isascii() else _strip_cf_only(tok)
-        if tok_s.startswith("conf_range="):
-            out.append(("conf_range", tok[tok.index("=") + 1 :]))
-        elif tok_s.startswith("conf="):
-            out.append(("conf", tok[tok.index("=") + 1 :]))
+        tok_s = _strip_cf_lstrip(tok)
+        m_cf = re.match(r"^(conf_range|conf)\s*=", tok_s)
+        if m_cf is not None:
+            out.append((m_cf.group(1), tok[tok.index("=") + 1 :]))
     return out
 
 
@@ -436,6 +445,131 @@ def _is_parser_backref_at(line: WCYLine, slot_idx: int, slot: Any, raw_toks: lis
     if len(toks) != len(line.slots) or slot_idx < 0 or slot_idx >= len(toks):
         return False
     return _PARSER_BACKREF_TOK_RE.match(_strip_cf_only(toks[slot_idx]).strip()) is not None
+
+
+_RESERVED_KEY_WS_RE = re.compile(r"^(?:from|conf|conf_range)(?:\s+!?=|!=)")
+_RESERVED_KEY_WS_STRICT_FROM_RE = re.compile(r"^(?:from(?:\s+!?=|!=)|(?:conf|conf_range)\s+!?=)")
+_QUOTED_OPT_RAIL_RE = re.compile(r'^"[^"]*"(?:\^[TFUC])?$', re.DOTALL)
+_QUOTED_PROSE_SUFFIX_RE = re.compile(r'^"[^"]*"[^\s=|^"]*$', re.DOTALL)
+_CONTRADICTORY_REFUTE_RE = re.compile(r"^\w[\w\-\.]*\s*!=\s*(.+)$", re.DOTALL)
+
+
+def _single_unquoted_rail_split(cleaned_s: str, is_quoted: bool = False) -> tuple[str, str | None]:
+    """Strip at most ONE trailing `^T/^F/^U/^C` rail suffix matching `wcy_parser._split_rail`."""
+    if is_quoted or _QUOTED_SURFACE_RE.match(cleaned_s) is not None:
+        return cleaned_s, None
+    if len(cleaned_s) >= 2 and cleaned_s[-2] == "^" and cleaned_s[-1] in "TFUC":
+        return cleaned_s[:-2], cleaned_s[-1]
+    return cleaned_s, None
+
+
+def has_malformed_quotes(line: WCYLine) -> bool:
+    """True iff `line.raw` has unbalanced `\"` or mid-token/scalar-field quote smuggling."""
+    if line.raw.count('"') % 2 != 0:
+        return True
+    if '"' not in line.raw:
+        return False
+    for tok in _raw_unquoted_tokens(line):
+        if '"' not in tok or not any(ch.isspace() or ch == "|" for ch in tok):
+            continue
+        tok_s = _strip_cf_ws(tok)
+        m_kv = re.match(r"^(\w[\w\-\.]*)\s*(!?=)\s*(.+)$", tok_s, re.DOTALL)
+        if m_kv is not None:
+            rhs = m_kv.group(3).strip()
+            if '"' in rhs and _QUOTED_OPT_RAIL_RE.match(rhs) is None:
+                return True
+        elif _QUOTED_OPT_RAIL_RE.match(tok_s) is None and _QUOTED_PROSE_SUFFIX_RE.match(tok_s) is None:
+            return True
+    return False
+
+
+def has_contradictory_refute_rail(line: WCYLine) -> bool:
+    """True iff any `tag!=val` token carries an unquoted contradictory `^T`/`^U`/`^C` suffix."""
+    for tok in _raw_unquoted_tokens(line):
+        tok_s = _strip_cf_ws(tok)
+        m_ref = _CONTRADICTORY_REFUTE_RE.match(tok_s)
+        if m_ref is None:
+            continue
+        rhs = m_ref.group(1).strip()
+        _, suf = _single_unquoted_rail_split(rhs)
+        if suf in ("T", "U", "C"):
+            return True
+    return False
+
+
+def has_malformed_reserved_key_token(
+    line: WCYLine,
+    raw_toks: list[str] | None = None,
+    *,
+    allow_refute_conf_slot: bool = False,
+) -> bool:
+    """True iff `line` carries `from`/`conf`/`conf_range` with ws/`!=` before `=` or non-void reserved/literal `__backref__` slots."""
+    tok_re = _RESERVED_KEY_WS_STRICT_FROM_RE if allow_refute_conf_slot else _RESERVED_KEY_WS_RE
+    for ut in _raw_untrimmed_tokens(line):
+        if tok_re.match(_strip_cf_lstrip(ut)) is not None:
+            return True
+    toks = raw_toks if raw_toks is not None else _raw_slot_tokens(line)
+    for idx_s, sl in enumerate(line.slots):
+        if not sl.is_void:
+            if sl.key == "from":
+                return True
+            if not allow_refute_conf_slot and sl.key in ("conf", "conf_range"):
+                return True
+        if sl.key == "__backref__" and not _is_parser_backref_at(line, idx_s, sl, toks):
+            return True
+    return False
+
+
+def _has_valid_lvl_and_ukv(line: WCYLine, raw_toks: list[str]) -> bool:
+    """Validate `lvl=`/`tag=`/`was=`/`now=`/`why=`/`note=` non-empty/operator/quoted/bounds rules on closure & hint lines."""
+    for ut in _raw_untrimmed_tokens(line):
+        ut_ncf = _strip_cf_lstrip(ut)
+        m_ukv = re.match(r"^(lvl|tag|was|now|why|note)\s*(!?=)(.*)$", ut_ncf, re.DOTALL)
+        if m_ukv is not None:
+            if _clean_ws(m_ukv.group(3)) == "":
+                return False
+            if m_ukv.group(1) in ("lvl", "tag", "was", "now") and m_ukv.group(2) != "=":
+                return False
+    seen_lvl: int | None = None
+    for idx_s, sl in enumerate(line.slots):
+        if sl.is_void or sl.key != "lvl":
+            continue
+        if sl.rail != "T":
+            return False
+        rv = str(sl.value)
+        rt = raw_toks[idx_s] if idx_s < len(raw_toks) else ""
+        rhs = _strip_cf_ws(rt[rt.index("=") + 1 :]) if "=" in rt else rv
+        if (
+            rhs.startswith('"')
+            or not re.match(r"^[1-9][0-9]*$", rv)
+            or len(rv) > 160
+            or int.bit_length(int(rv)) > _MAX_INT_BITS
+        ):
+            return False
+        lv_i = int(rv)
+        if seen_lvl is not None and lv_i != seen_lvl:
+            return False
+        seen_lvl = lv_i
+    return True
+
+
+def is_valid_g4_tail_candidate(line: WCYLine) -> bool:
+    """Shared structural validity check for non-targeted `!` G4 tail discharge lines (B5–B13)."""
+    if has_malformed_quotes(line) or has_contradictory_refute_rail(line):
+        return False
+    if any(not is_valid_conf_token(ck, cv) for ck, cv in _raw_conf_tokens(line)):
+        return False
+    _, bad_from = _from_token_status_core(line)
+    if bad_from or any(not is_valid_provenance_label(lb) for lb in line.from_labels):
+        return False
+    raw_toks = _raw_slot_tokens(line)
+    if len(raw_toks) != len(line.slots):
+        return False
+    if has_malformed_reserved_key_token(line, raw_toks):
+        return False
+    if any(sl.is_void or is_question_positional_slot(sl) or sl.rail != "T" for sl in line.slots):
+        return False
+    return _has_valid_lvl_and_ukv(line, raw_toks)
 
 
 def _gate_rail_slots(line: WCYLine) -> list[tuple[str, str]]:
@@ -932,16 +1066,16 @@ def normalize_cf_void_lines(lines: list[WCYLine]) -> list[WCYLine]:
                 k_m = m_kv.group(1)
                 rhs_ncf = m_kv.group(2).strip()
                 def_rail = "F" if m_ref is not None else "T"
-                if _QUOTED_SURFACE_RE.match(rhs_ncf) is not None and raw_rhs.count('"') >= 2:
-                    val_out = raw_rhs[raw_rhs.index('"') + 1 : raw_rhs.rindex('"')]
-                    rail_out = def_rail
-                elif len(rhs_ncf) >= 2 and rhs_ncf[-2] == "^" and rhs_ncf[-1] in "TFUC":
-                    rail_out = rhs_ncf[-1]
-                    base_rhs = _strip_unquoted_rail_tail(rhs_ncf, is_quoted=False)
+                base_rhs, suf_rhs = _single_unquoted_rail_split(rhs_ncf)
+                if suf_rhs is not None:
+                    rail_out = "F" if (m_ref is not None and suf_rhs in ("T", "U", "C")) else suf_rhs
                     if _QUOTED_SURFACE_RE.match(base_rhs) is not None and raw_rhs.count('"') >= 2:
                         val_out = raw_rhs[raw_rhs.index('"') + 1 : raw_rhs.rindex('"')]
                     else:
                         val_out = base_rhs
+                elif _QUOTED_SURFACE_RE.match(rhs_ncf) is not None and raw_rhs.count('"') >= 2:
+                    val_out = raw_rhs[raw_rhs.index('"') + 1 : raw_rhs.rindex('"')]
+                    rail_out = def_rail
                 else:
                     val_out = rhs_ncf
                     rail_out = def_rail
@@ -952,12 +1086,8 @@ def normalize_cf_void_lines(lines: list[WCYLine]) -> list[WCYLine]:
                 continue
             is_first_pos = not saw_nonvoid_pos
             saw_nonvoid_pos = True
-            eff_rail = (
-                tok_ncf[-1]
-                if (len(tok_ncf) >= 2 and tok_ncf[-2] == "^" and tok_ncf[-1] in "TFUC")
-                else sl.rail
-            )
-            rt_base = _strip_unquoted_rail_tail(tok_ncf, is_quoted=False)
+            rt_base, suf_pos = _single_unquoted_rail_split(tok_ncf)
+            eff_rail = suf_pos if suf_pos is not None else sl.rail
             if _QUOTED_SURFACE_RE.match(rt_base) is not None and raw_t.count('"') >= 2:
                 canon_val = raw_t[raw_t.index('"') + 1 : raw_t.rindex('"')]
             else:
@@ -984,7 +1114,7 @@ def normalize_cf_void_lines(lines: list[WCYLine]) -> list[WCYLine]:
                 new_conf = None
                 new_conf_range = None
             for utok_ord in _raw_unquoted_tokens(ln):
-                utok_ncf = utok_ord if utok_ord.isascii() else _strip_cf_only(utok_ord)
+                utok_ncf = _strip_cf_ws(utok_ord)
                 if saw_cf_from and utok_ncf.startswith("from="):
                     raw_pay_o = utok_ord[utok_ord.index("=") + 1 :]
                     added_fo = False
@@ -999,7 +1129,7 @@ def normalize_cf_void_lines(lines: list[WCYLine]) -> list[WCYLine]:
                     if not added_fo and raw_pay_o.strip():
                         new_from_labels.append(raw_pay_o.strip())
                 elif saw_cf_conf and utok_ncf.startswith("conf_range="):
-                    m_cro = re.match(r"^([\d.]+)\.\.([\d.]+)$", utok_ncf[11:])
+                    m_cro = re.match(r"^([\d.]+)\.\.([\d.]+)$", utok_ncf[11:].strip())
                     if m_cro is not None:
                         try:
                             new_conf_range = (float(m_cro.group(1)), float(m_cro.group(2)))
@@ -1007,7 +1137,7 @@ def normalize_cf_void_lines(lines: list[WCYLine]) -> list[WCYLine]:
                             pass
                 elif saw_cf_conf and utok_ncf.startswith("conf="):
                     try:
-                        new_conf = float(utok_ncf[5:])
+                        new_conf = float(utok_ncf[5:].strip())
                     except ValueError:
                         pass
         new_slots = [
@@ -1478,9 +1608,11 @@ def _g6_comma_items(raw_rhs: str, allow_trailing_bare_empty: bool = False) -> li
 
 def _from_token_status_core(line: WCYLine) -> tuple[bool, bool]:
     has_tok = bool(line.from_refs or line.from_labels)
-    has_empty = False
+    has_empty = any(not sl.is_void and sl.key == "from" for sl in line.slots)
+    if has_empty:
+        has_tok = True
     for utok_f in _raw_untrimmed_tokens(line):
-        utok_ncf_f = utok_f if utok_f.isascii() else _strip_cf_only(utok_f)
+        utok_ncf_f = _strip_cf_lstrip(utok_f)
         if utok_ncf_f.startswith("from="):
             has_tok = True
             pay_f = utok_f[utok_f.index("=") + 1 :]
@@ -1488,6 +1620,9 @@ def _from_token_status_core(line: WCYLine) -> tuple[bool, bool]:
                 c_it == "" for _, c_it, _ in _g6_comma_items(pay_f, allow_trailing_bare_empty=False)
             ):
                 has_empty = True
+        elif re.match(r"^from(?:\s+!?=|!=)", utok_ncf_f) is not None:
+            has_tok = True
+            has_empty = True
     return has_tok, has_empty
 
 
@@ -1799,10 +1934,12 @@ def g6_problems(lines: list[WCYLine]) -> list[str]:
         saw_raw_from_tok = False
         slot_u_idx = 0
         for ui_g6, utok_g6 in enumerate(_raw_untrimmed_tokens(line)):
-            utok_ncf_g6 = utok_g6 if utok_g6.isascii() else _strip_cf_only(utok_g6)
+            utok_ncf_g6 = _strip_cf_lstrip(utok_g6)
             if utok_ncf_g6.startswith("from="):
                 saw_raw_from_tok = True
-                tok_has_cf_from = utok_g6 != utok_ncf_g6
+                tok_has_cf_from = (utok_g6 != _strip_cf_only(utok_g6)) or (
+                    "=" in utok_g6 and utok_g6[: utok_g6.index("=")] != "from"
+                )
                 urhs_from = utok_g6[utok_g6.index("=") + 1 :]
                 if urhs_from == "" and not tok_has_cf_from:
                     continue
@@ -2536,8 +2673,13 @@ def _closure_record_local_ok(
 ) -> bool:
     if line.kind not in ("resolve", "obstruction") or line.record is None or not line.record.target:
         return False
+    if has_malformed_quotes(line) or has_contradictory_refute_rail(line):
+        return False
     if _parse_record(line.phase, line.slots, line.tags) != line.record:
         return False
+    for ck_cr, cv_cr in _raw_conf_tokens(line):
+        if not is_valid_conf_token(ck_cr, cv_cr):
+            return False
     tgt = line.record.target
     _, bad_from_cr = _from_token_status_core(line)
     if bad_from_cr:
@@ -2550,41 +2692,21 @@ def _closure_record_local_ok(
     for lab_cr in line.from_labels:
         if not is_valid_provenance_label(lab_cr):
             return False
-    for ut_cr in _raw_untrimmed_tokens(line):
-        ut_ncf_cr = ut_cr if ut_cr.isascii() else _strip_cf_only(ut_cr)
-        m_ukv = re.match(r"^(lvl|tag|was|now|why|note)\s*(!?=)(.*)$", ut_ncf_cr, re.DOTALL)
-        if m_ukv is not None:
-            if _clean_ws(m_ukv.group(3)) == "":
-                return False
-            if m_ukv.group(1) in ("lvl", "tag", "was", "now") and m_ukv.group(2) != "=":
-                return False
     raw_toks_cr = _raw_slot_tokens(line)
-    seen_lvl_cr: int | None = None
-    for idx_cr, sl_cr in enumerate(line.slots):
+    if len(raw_toks_cr) != len(line.slots):
+        return False
+    if has_malformed_reserved_key_token(line, raw_toks_cr):
+        return False
+    if not _has_valid_lvl_and_ukv(line, raw_toks_cr):
+        return False
+    for sl_cr in line.slots:
         if sl_cr.is_void:
             if line.kind == "obstruction":
                 return False
             continue
         if is_question_positional_slot(sl_cr):
             return False
-        if sl_cr.key == "lvl":
-            if sl_cr.rail != "T":
-                return False
-            rv_cr = str(sl_cr.value)
-            rt_cr = raw_toks_cr[idx_cr] if idx_cr < len(raw_toks_cr) else ""
-            rhs_cr = rt_cr[rt_cr.index("=") + 1 :].strip() if "=" in rt_cr else rv_cr
-            if (
-                rhs_cr.startswith('"')
-                or not re.match(r"^[1-9][0-9]*$", rv_cr)
-                or len(rv_cr) > 160
-                or int.bit_length(int(rv_cr)) > _MAX_INT_BITS
-            ):
-                return False
-            lv_i_cr = int(rv_cr)
-            if seen_lvl_cr is not None and lv_i_cr != seen_lvl_cr:
-                return False
-            seen_lvl_cr = lv_i_cr
-        elif sl_cr.key == "tag" and str(sl_cr.value) != tgt:
+        if sl_cr.key == "tag" and str(sl_cr.value) != tgt:
             return False
     if line.kind == "obstruction":
         return all(sl.rail == "T" for sl in line.slots)
@@ -2898,17 +3020,51 @@ def valid_closure_line_nums(
     return _valid_closure_line_nums_impl(lines, iso_bounds=iso_bounds, from_full_doc=False)
 
 
+def record_con_onset(
+    con_onsets: dict[str, int],
+    last_closed: dict[str, int],
+    tag: str,
+    pos: int,
+) -> None:
+    """
+    Update active conflict episode onset for `tag` under G3-RECONFLICT (v2.2).
+
+    Preserves the first onset of an already-open conflict episode so repeated
+    assertions do not overwrite the true episode start, while advancing to `pos`
+    whenever a conflict recurs strictly after a prior closure (`c > onset`).
+    """
+    prev = con_onsets.get(tag)
+    if prev is None:
+        con_onsets[tag] = pos
+        return
+    closed_pos = last_closed.get(tag)
+    if closed_pos is not None and closed_pos > prev:
+        con_onsets[tag] = pos
+
+
 def has_valid_void_hint(vline: WCYLine) -> bool:
-    """True iff `vline` carries `hint=` and every `hint=` token/slot is `T`-rail, non-empty, and non-nullish."""
+    """True iff `vline` carries `hint=` with valid bookkeeping/`conf` tokens, quotes, and all `hint=` non-nullish `T`-rail."""
     if type(vline) is not WCYLine:
         raise ValueError("vline must be a WCYLine instance")
     if getattr(vline, "_parsed_doc_stamp", None) is not None and _read_verified_line_stamp(vline) is None:
         raise ValueError("parsed_lines WCYLine was modified or carries an invalid document stamp")
     if not _line_matches_raw(vline):
         return False
+    if has_malformed_quotes(vline) or has_contradictory_refute_rail(vline):
+        return False
     vline = normalize_cf_void_lines([vline])[0]
+    if any(not is_valid_conf_token(ck_h, cv_h) for ck_h, cv_h in _raw_conf_tokens(vline)):
+        return False
+    _, bad_from_h = _from_token_status_core(vline)
+    if bad_from_h or any(not is_valid_provenance_label(lb_h) for lb_h in vline.from_labels):
+        return False
+    raw_toks_h = _raw_slot_tokens(vline)
+    if len(raw_toks_h) != len(vline.slots):
+        return False
+    if has_malformed_reserved_key_token(vline, raw_toks_h) or not _has_valid_lvl_and_ukv(vline, raw_toks_h):
+        return False
     for utok_h in _raw_untrimmed_tokens(vline):
-        utok_ncf_h = utok_h if utok_h.isascii() else _strip_cf_only(utok_h)
+        utok_ncf_h = _strip_cf_lstrip(utok_h)
         m_rh = re.match(r"^hint\s*(!?=)(.*)$", utok_ncf_h, re.DOTALL)
         if m_rh is not None:
             if m_rh.group(1) != "=":
@@ -2927,7 +3083,6 @@ def has_valid_void_hint(vline: WCYLine) -> bool:
             hc_u, hi_u, _ = _g6_clean_and_inner(raw_rhs_h)
             if hc_u == "" or hi_u == "" or hc_u.lower() in G6_NULLISH or hi_u.lower() in G6_NULLISH:
                 return False
-    raw_toks_h = _raw_slot_tokens(vline)
     found_hint = False
     for idx_h, sl_h in enumerate(vline.slots):
         if sl_h.key != "hint" or sl_h.is_void:
@@ -3421,7 +3576,7 @@ class Session(metaclass=_FinalKernelMeta):
     _tag_seen: dict[str, int] = field(default_factory=dict, init=False)  # tag -> op idx
     _void_since: dict[str, int] = field(default_factory=dict, init=False)
     _closed_at: dict[str, int] = field(default_factory=dict, init=False)
-    _con_first: dict[str, int] = field(default_factory=dict, init=False)   # first-ever CON onset per tag (G3 anchor)
+    _con_first: dict[str, int] = field(default_factory=dict, init=False)   # active CON episode onset per tag (G3-RECONFLICT anchor)
     # (op_index, tag, lvl, rail, "accrue"|"set") — replayable evidence log
     _events: list[tuple[int, str, int, str, str]] = field(default_factory=list, init=False)
     _defining: dict[str, list[str]] = field(default_factory=dict, init=False)   # tag -> anchors
@@ -3954,9 +4109,6 @@ class Session(metaclass=_FinalKernelMeta):
                 rails_s = _gate_rail_slots(pln_s)
                 for stag_s in _gate_seen_tags(pln_s):
                     rebuilt_tag_seen.setdefault(stag_s, neg_idx)
-                for ctag_s, crail_s in rails_s:
-                    if crail_s == "C":
-                        rebuilt_con_first.setdefault(ctag_s, neg_idx)
                 if pln_s.line_num in vc_ab_s:
                     tgt_s = pln_s.record.target
                     rebuilt_closed_at[tgt_s] = neg_idx
@@ -3976,8 +4128,11 @@ class Session(metaclass=_FinalKernelMeta):
                             rebuilt_per_level[(rtag_s, pln_s.lvl)] = merge(
                                 rebuilt_per_level.get((rtag_s, pln_s.lvl), UNK), inc_s
                             )
-                            if rebuilt_joined[rtag_s].rail == "C":
-                                rebuilt_con_first.setdefault(rtag_s, neg_idx)
+                            if rrail_s in ("T", "F", "C") and rebuilt_joined[rtag_s].rail == "C":
+                                record_con_onset(rebuilt_con_first, rebuilt_closed_at, rtag_s, neg_idx)
+                for ctag_s, crail_s in rails_s:
+                    if crail_s == "C":
+                        record_con_onset(rebuilt_con_first, rebuilt_closed_at, ctag_s, neg_idx)
             for idx_m, mpl in enumerate(m_plines):
                 raw_tm = _raw_slot_tokens(mpl)
                 for idx_ms, ms in enumerate(mpl.slots):
@@ -3988,8 +4143,8 @@ class Session(metaclass=_FinalKernelMeta):
                         rebuilt_per_level[(ms.key, 1)] = merge(rebuilt_per_level.get((ms.key, 1), UNK), inc_m_s)
                         rebuilt_tag_seen.setdefault(ms.key, 0)
                         rebuilt_events.append((0, ms.key, 1, ms.rail, "accrue"))
-                        if ms.rail == "C" or rebuilt_joined[ms.key].rail == "C":
-                            rebuilt_con_first.setdefault(ms.key, 0)
+                        if ms.rail in ("T", "F", "C") and rebuilt_joined[ms.key].rail == "C":
+                            record_con_onset(rebuilt_con_first, rebuilt_closed_at, ms.key, 0)
                         rebuilt_defining.setdefault(ms.key, []).append(raw_ops[0].anchor)
             cur_ln = merge_start + _count_lines(m_s)
             _check_bounded_int(cur_ln, "restored merge next_surface_line", 0)
@@ -4224,8 +4379,8 @@ class Session(metaclass=_FinalKernelMeta):
                     rebuilt_per_level[(t_op, e_op.lvl)] = merge(
                         rebuilt_per_level.get((t_op, e_op.lvl), UNK), inc_op
                     )
-                    if r_op == "C" or rebuilt_joined[t_op].rail == "C":
-                        rebuilt_con_first.setdefault(t_op, op_i)
+                    if r_op in ("T", "F", "C") and rebuilt_joined[t_op].rail == "C":
+                        record_con_onset(rebuilt_con_first, rebuilt_closed_at, t_op, op_i)
                 elif e_op.kind == "act":
                     if e_op.lvl != 1:
                         raise KernelError(E_BAD_OP, "restored act lvl must be 1", op_i)
@@ -4565,19 +4720,14 @@ class Session(metaclass=_FinalKernelMeta):
         conversational obligation: a conflict raised and never settled, or a
         query asked and never answered, refuses to close and names the tag.
         """
-        # Discharge means "this tag carries a closure record", not "a record
-        # follows the most recent mention". The corpus legitimately records an
-        # obstruction and then re-states the open question — "still unsettled,
-        # here is what would settle it" — and G3/G4 accept that, collecting
-        # every record per target without requiring one after the last mention.
-        # An ordering rule here would reject documents the format allows.
-        #
-        # Alignment with G3 (v2.1.2): G3 requires a closure record AFTER the
-        # tag's FIRST conflict onset. "Any record discharges" agreed with that
-        # everywhere except one case: the only record PRECEDES the first onset
-        # (resolve to F, then assert the tag on the asserting rail -> F|T = C).
-        # The kernel used to close such a document and G3 rejected it. The rule
-        # below is G3's own rule, so re-statements after a record still close.
+        # Discharge means "this tag carries a closure record strictly after its
+        # open onset":
+        # - Void obligations (`G4`): track first `?tag` onset; an obstruction
+        #   followed by a re-stated question (`?tag`) still closes.
+        # - Conflict obligations (`G3-RECONFLICT`, v2.2): track the active
+        #   conflict episode onset via `record_con_onset`. After a closure, any
+        #   new explicit `^C` or `T`/`F`/`C` assertion whose state lands in `CON`
+        #   advances `_con_first[tag]`, requiring a new closure strictly after it.
         _require_session_initialized(self)
         if self._closed:
             raise KernelError(E_BAD_OP, "session is already closed", len(self._ops))
@@ -4678,6 +4828,7 @@ class Session(metaclass=_FinalKernelMeta):
         seen_tag_lines: dict[str, list[int]] = {}
         def_lines: dict[str, list[int]] = {}
         con_first_ln: dict[str, int] = {}
+        con_last_closed_ln: dict[str, int] = {}
         void_first_ln: dict[str, int] = {}
         closures_ln: dict[str, list[int]] = {}
         sim_state: dict[str, Atom] = {}
@@ -4705,11 +4856,10 @@ class Session(metaclass=_FinalKernelMeta):
                 void_first_ln.setdefault(vt, l.line_num)
             raw_toks_l = _raw_slot_tokens(l)
             rails_l = _gate_rail_slots(l)
-            for rtag_c, rrail_c in rails_l:
-                if rrail_c == "C":
-                    con_first_ln.setdefault(rtag_c, l.line_num)
             if l.kind == "obstruction" and l.line_num in vc_vsg:
-                closures_ln.setdefault(l.record.target, []).append(l.line_num)
+                tgt_obs = l.record.target
+                closures_ln.setdefault(tgt_obs, []).append(l.line_num)
+                con_last_closed_ln[tgt_obs] = l.line_num
             if l.kind == "resolve":
                 rec = l.record
                 tgt = rec.target if rec is not None else None
@@ -4744,13 +4894,23 @@ class Session(metaclass=_FinalKernelMeta):
                     readings_chk.add(j_s.get(tgt, "U"))
                 if was_u not in readings_chk:
                     raise KernelError(E_NOT_OPEN, f"line {l.line_num}: was={was_u} not in {sorted(readings_chk)}", len(self._ops))
+                if l.line_num not in vc_vsg:
+                    raise KernelError(
+                        E_BAD_OP,
+                        f"line {l.line_num}: resolve record rejected by closure validator",
+                        len(self._ops),
+                    )
                 closures_ln.setdefault(tgt, []).append(l.line_num)
+                con_last_closed_ln[tgt] = l.line_num
                 sim_state[tgt] = atom_for_rail(now_u)
             elif l.kind == "normal":
                 for rtag, rrail in rails_l:
                     sim_state[rtag] = merge(sim_state.get(rtag, UNK), self._safe_atom(rrail))
-                    if sim_state[rtag].rail == "C":
-                        con_first_ln.setdefault(rtag, l.line_num)
+                    if rrail in ("T", "F", "C") and sim_state[rtag].rail == "C":
+                        record_con_onset(con_first_ln, con_last_closed_ln, rtag, l.line_num)
+            for rtag_c, rrail_c in rails_l:
+                if rrail_c == "C":
+                    record_con_onset(con_first_ln, con_last_closed_ln, rtag_c, l.line_num)
             anc_tags_l = line_anchor_tags(l, raw_toks_l) if l.phase in (".", ":") else []
             if l.from_refs and anc_tags_l:
                 for atag_l in anc_tags_l:
@@ -4781,7 +4941,10 @@ class Session(metaclass=_FinalKernelMeta):
             raise KernelError(E_BAD_OP, vr.errors[0], len(self._ops))
 
         if check_closure:
-            unclosed_c = [t for t, ln_c in sorted(con_first_ln.items()) if not any(c > ln_c for c in closures_ln.get(t, []))]
+            unclosed_c = [
+                t for t, ln_c in sorted(con_first_ln.items())
+                if (c_ln := con_last_closed_ln.get(t)) is None or c_ln <= ln_c
+            ]
             if unclosed_c:
                 raise KernelError(E_OPEN_CON, f"conflict left open on {unclosed_c}", len(self._ops))
             unclosed_v = [t for t, ln_v in sorted(void_first_ln.items()) if not any(c > ln_v for c in closures_ln.get(t, []))]
@@ -4793,7 +4956,7 @@ class Session(metaclass=_FinalKernelMeta):
         return self._joined.get(tag, UNK).rail
 
     def _open_cons(self) -> list[str]:
-        """Tags whose first conflict onset has no later closure record (strict c > onset, matching G3)."""
+        """Tags whose active conflict episode onset has no strictly later closure record (c > onset, matching G3-RECONFLICT)."""
         return sorted(
             t for t, onset in self._con_first.items()
             if (c := self._closed_at.get(t)) is None or c <= onset
@@ -5024,7 +5187,8 @@ class Session(metaclass=_FinalKernelMeta):
         e = self._emit("obstruct", {"tag": tag,
                                     "evidence": self._ground(tag, evidence),
                                     "note": note})
-        self._closed_at[tag] = len(self._ops) - 1
+        op_idx = len(self._ops) - 1
+        self._closed_at[tag] = op_idx
         return e.anchor
 
     def _op_retract(self, op) -> str:
@@ -5263,9 +5427,6 @@ class Session(metaclass=_FinalKernelMeta):
             rails_ln = _gate_rail_slots(pln)
             for stag_ln in _gate_seen_tags(pln):
                 new_tag_seen.setdefault(stag_ln, neg_i)
-            for ctag, crail in rails_ln:
-                if crail == "C":
-                    new_con_first.setdefault(ctag, neg_i)
             if pln.line_num in vc_ab:
                 tgt = pln.record.target
                 new_closed_at[tgt] = neg_i
@@ -5283,8 +5444,11 @@ class Session(metaclass=_FinalKernelMeta):
                     new_per_level[(rtag, pln.lvl)] = merge(
                         new_per_level.get((rtag, pln.lvl), UNK), inc_a
                     )
-                    if pre_joined_sim[rtag].rail == "C":
-                        new_con_first.setdefault(rtag, neg_i)
+                    if rrail in ("T", "F", "C") and pre_joined_sim[rtag].rail == "C":
+                        record_con_onset(new_con_first, new_closed_at, rtag, neg_i)
+            for ctag, crail in rails_ln:
+                if crail == "C":
+                    record_con_onset(new_con_first, new_closed_at, ctag, neg_i)
 
         op_idx = len(self._ops)
         new_joined: dict[str, Atom] = dict(pre_joined_sim)
@@ -5294,8 +5458,8 @@ class Session(metaclass=_FinalKernelMeta):
             new_per_level[(tag, 1)] = merge(new_per_level.get((tag, 1), UNK), inc_m)
             new_tag_seen.setdefault(tag, op_idx)
             new_events.append((op_idx, tag, 1, rail, "accrue"))
-            if rail == "C" or new_joined[tag].rail == "C":
-                new_con_first.setdefault(tag, op_idx)
+            if rail in ("T", "F", "C") and new_joined[tag].rail == "C":
+                record_con_onset(new_con_first, new_closed_at, tag, op_idx)
 
         merge_start = 1 + _count_lines(candidate_sections[0]) + _count_lines(candidate_sections[1])
         next_surf_m = merge_start + _count_lines(candidate_sections[2])
@@ -5399,7 +5563,7 @@ class Session(metaclass=_FinalKernelMeta):
                             len(self._ops),
                         )
                     raw_lv_s = str(sl.value)
-                    rhs_lv = rt_lv[rt_lv.index("=") + 1 :].strip() if "=" in rt_lv else raw_lv_s
+                    rhs_lv = _strip_cf_ws(rt_lv[rt_lv.index("=") + 1 :]) if "=" in rt_lv else raw_lv_s
                     if (
                         rhs_lv.startswith('"')
                         or not re.match(r"^[1-9][0-9]*$", raw_lv_s)
@@ -5492,6 +5656,30 @@ class Session(metaclass=_FinalKernelMeta):
                         f"{label_s} line {pln.line_num}: void ?{vt_chk} uses reserved bookkeeping key",
                         len(self._ops),
                     )
+            if has_malformed_quotes(pln):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"{label_s} line {pln.line_num}: unbalanced or malformed double quotes",
+                    len(self._ops),
+                )
+            if has_contradictory_refute_rail(pln):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"{label_s} line {pln.line_num}: refutation '!=' contradicts explicit rail suffix",
+                    len(self._ops),
+                )
+            if has_malformed_reserved_key_token(pln):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"{label_s} line {pln.line_num}: malformed reserved bookkeeping token",
+                    len(self._ops),
+                )
+            if len(_raw_slot_tokens(pln)) != len(pln.slots):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"{label_s} line {pln.line_num}: slot tokenization mismatch",
+                    len(self._ops),
+                )
             if pln.record and pln.record.target in _RESERVED_SLOT_KEYS:
                 raise KernelError(
                     E_BAD_OP,
@@ -6078,6 +6266,31 @@ class Session(metaclass=_FinalKernelMeta):
         probs = g6_problems(lines)
         if probs:
             raise KernelError(E_NULL_VALUE, probs[0], len(self._ops))
+        for ln_chk_b in lines:
+            if has_malformed_quotes(ln_chk_b):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"rendered line {ln_chk_b.line_num} contains unbalanced or malformed double quotes",
+                    len(self._ops),
+                )
+            if has_contradictory_refute_rail(ln_chk_b):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"rendered line {ln_chk_b.line_num} mixes refutation '!=' with contradictory rail suffix",
+                    len(self._ops),
+                )
+            if has_malformed_reserved_key_token(ln_chk_b):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"rendered line {ln_chk_b.line_num} contains malformed reserved bookkeeping token",
+                    len(self._ops),
+                )
+            if len(_raw_slot_tokens(ln_chk_b)) != len(ln_chk_b.slots):
+                raise KernelError(
+                    E_BAD_OP,
+                    f"rendered line {ln_chk_b.line_num} has slot tokenization mismatch",
+                    len(self._ops),
+                )
         if len(lines) != len(cand):
             raise KernelError(
                 E_BAD_OP,
@@ -6507,7 +6720,7 @@ class Session(metaclass=_FinalKernelMeta):
         return joined.rail, at_level.rail
 
     def _accrue(self, tag: str, rail: str, lvl: int) -> None:
-        """Lattice update, matching gates.state_before exactly."""
+        """Lattice update, matching gates.state_before and G3-RECONFLICT."""
         op_idx = len(self._ops) - 1
         self._tag_seen.setdefault(tag, op_idx)
         self._events.append((op_idx, tag, lvl, rail, "accrue"))
@@ -6515,8 +6728,8 @@ class Session(metaclass=_FinalKernelMeta):
         self._joined[tag] = merge(self._joined.get(tag, UNK), incoming)
         key = (tag, lvl)
         self._per_level[key] = merge(self._per_level.get(key, UNK), incoming)
-        if self._joined[tag].rail == "C":
-            self._con_first.setdefault(tag, op_idx)
+        if rail in ("T", "F", "C") and self._joined[tag].rail == "C":
+            record_con_onset(self._con_first, self._closed_at, tag, op_idx)
 
     # ── render ─────────────────────────────────────────────────────────────
 

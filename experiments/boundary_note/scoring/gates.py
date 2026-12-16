@@ -9,7 +9,7 @@ Gate definitions (the local, no-cost gate set):
   G1 parse            wcy_parser parse_rate == 1.0 over every candidate line
   G2 laws             verify_laws() passes AND document build + merge raise
                       nothing on this document
-  G3 con-discipline   every ^C atom is later resolved or obstructed
+  G3 con-discipline   every conflict episode ends in a strictly later resolve or obstruction (G3-RECONFLICT)
   G4 void-cycle       every ?tag terminates in resolve (:) / obstruction (!)
                       or is explicitly marked unresolved at the trace tail
                       with its hint= preserved
@@ -87,19 +87,25 @@ from wcy_author import (  # type: ignore  # noqa: E402
     first_non_dual_slot_idx as _first_non_dual_slot_idx,
     from_token_status as _from_token_status,
     g6_problems as _g6_problems,
+    has_contradictory_refute_rail as _has_contradictory_refute_rail,
+    has_malformed_quotes as _has_malformed_quotes,
+    has_malformed_reserved_key_token as _has_malformed_reserved_key_token,
     has_merge_section_roles as _has_merge_section_roles,
     has_valid_void_hint as _has_valid_void_hint,
     is_question_positional_slot as _is_question_positional_slot,
     is_valid_closure_record as _is_valid_closure_record,
     is_valid_conf_token as _is_valid_conf_token,
+    is_valid_g4_tail_candidate as _is_valid_g4_tail_candidate,
     is_valid_provenance_label as _is_valid_provenance_label,
     line_anchor_tags as _line_anchor_tags,
     merge_source_bounds_by_line as _merge_source_bounds_by_line,
     normalize_cf_void_lines as _normalize_cf_void_lines,
+    record_con_onset as _record_con_onset,
     resolve_verified_iso_bounds as _resolve_verified_iso_bounds,
     slot_is_dual_annotation as _slot_is_dual_annotation,
     stamp_parsed_lines as _stamp_parsed_lines,
     strip_dual_annotation_slots as _strip_dual_annotation_slots,
+    _strip_cf_ws as _strip_cf_ws,
     void_hint_options as _void_hint_options,
 )
 
@@ -311,36 +317,40 @@ def g2_laws(text: str, kind: str) -> GateResult:
 def g3_con_discipline(text: str, kind: str) -> GateResult:
     lines = parsed_lines(text)
     events = replay_states(lines)
+    vc_g3 = _cached_or_compute_valid_closures(lines, iso_bounds=_merge_source_bounds_by_line(text))
 
-    # A CON atom arises either from an explicit ^C rail or from a T⊔F join.
-    con_first_seen: dict[str, int] = {}
+    # G3-RECONFLICT (v2.2): track each active conflict episode's onset so a
+    # valid closure only settles prior conflicts; any explicit ^C slot or
+    # normal-line T/F/C assertion whose joined state lands in CON re-opens G3
+    # until a strictly later valid closure record (c > onset) closes it.
+    con_onsets: dict[str, int] = {}
+    last_closed: dict[str, int] = {}
+    bad_quote_lines: list[int] = []
     for ev in events:
         line = ev["line"]
-        for tag, rail in con_first_seen_candidates(line):
-            con_first_seen.setdefault(tag, line.line_num)
-        for tag, rail in ev["after"].items():
-            if rail == "C":
-                con_first_seen.setdefault(tag, line.line_num)
-
-    if not con_first_seen:
-        return True, "G3: no ^C atoms"
-
-    # Collect EVERY record line per target, not just the first: a tag that was
-    # resolved at one level and later reaches CON at another is closed by the
-    # LATER record, and keeping only the first would mask it.
-    closures: dict[str, list[int]] = {}
-    vc_g3 = _cached_or_compute_valid_closures(lines, iso_bounds=_merge_source_bounds_by_line(text))
-    for line in lines:
-        if line.line_num in vc_g3:
-            closures.setdefault(line.record.target, []).append(line.line_num)
+        lnum = line.line_num
+        if line.phase in (".", ":") and _has_malformed_quotes(line):
+            bad_quote_lines.append(lnum)
+        if lnum in vc_g3 and line.record is not None and line.record.target:
+            last_closed[line.record.target] = lnum
+        for tag, _rail in con_first_seen_candidates(line):
+            _record_con_onset(con_onsets, last_closed, tag, lnum)
+        if line.kind == "normal":
+            for tag, rail in _rail_slots(line):
+                if rail in ("T", "F", "C") and ev["after"].get(tag) == "C":
+                    _record_con_onset(con_onsets, last_closed, tag, lnum)
 
     unclosed = [
-        f"{tag}@{ln}" for tag, ln in sorted(con_first_seen.items())
-        if not any(c > ln for c in closures.get(tag, []))
+        f"{tag}@{ln}" for tag, ln in sorted(con_onsets.items())
+        if (c := last_closed.get(tag)) is None or c <= ln
     ]
     if unclosed:
         return False, f"G3: CON atoms without a later resolve/obstruction: {unclosed[:5]}"
-    return True, f"G3: {len(con_first_seen)} CON atom(s), all closed"
+    if bad_quote_lines:
+        return False, f"G3: malformed/unbalanced double quotes on evidence line(s): {bad_quote_lines[:5]}"
+    if not con_onsets:
+        return True, "G3: no ^C atoms"
+    return True, f"G3: {len(con_onsets)} CON atom(s), all closed"
 
 
 def con_first_seen_candidates(line: WCYLine) -> list[tuple[str, str]]:
@@ -391,7 +401,7 @@ def g4_void_cycle(text: str, kind: str) -> GateResult:
             continue
         if line.kind == "obstruction" and line.record is not None and bool(line.record.target):
             continue
-        if any(sl.is_void or _is_question_positional_slot(sl) or sl.rail != "T" for sl in line.slots):
+        if not _is_valid_g4_tail_candidate(line):
             continue
         raw_toks = _raw_slot_tokens(line)
         cand_slots = [
@@ -563,6 +573,9 @@ def g5_resolve_integrity(text: str, kind: str) -> GateResult:
 def g6_retraction_form(text: str, kind: str) -> GateResult:
     lines = parsed_lines(text)
     problems = _g6_problems(lines)
+    for ln_q in lines:
+        if _has_malformed_quotes(ln_q):
+            problems.append(f"line {ln_q.line_num}: unbalanced or malformed double quotes")
     if problems:
         return False, f"G6: {len(problems)} deletion expression(s): {problems[:5]}"
     return True, "G6: no deletion form; retraction is refuting-rail only"
@@ -578,6 +591,12 @@ def g7_rail_sanity(text: str, kind: str) -> GateResult:
     problems: list[str] = []
     for line in lines:
         sec_lo = iso_bounds.get(line.line_num, (1, 0))[0]
+        if _has_contradictory_refute_rail(line):
+            problems.append(f"line {line.line_num}: refutation '!=' contradicts explicit rail suffix")
+        if _has_malformed_quotes(line):
+            problems.append(f"line {line.line_num}: unbalanced or malformed double quotes")
+        if _has_malformed_reserved_key_token(line, allow_refute_conf_slot=True):
+            problems.append(f"line {line.line_num}: malformed reserved bookkeeping slot or literal __backref__")
         rails = _rail_slots(line)
         risky = [t for t, r in rails if r in ("F", "C")]
         if risky:
@@ -590,6 +609,12 @@ def g7_rail_sanity(text: str, kind: str) -> GateResult:
                 if refs_valid and labels_valid and (has_from if has_raw_from else prior_in_scope):
                     continue
                 problems.append(f"line {line.line_num}: ^{'F/C'} atom {tag!r} with no valid prior from= or prior observation")
+        for ck_g7, cv_g7 in _raw_conf_tokens(line):
+            cv_g7_s = _strip_cf_ws(cv_g7)
+            if cv_g7_s.endswith(("^F", "^C")):
+                problems.append(
+                    f"line {line.line_num}: {ck_g7}={cv_g7!r} carries disallowed rail suffix"
+                )
         for tag in _seen_tags(line):
             seen_tag_lines.setdefault(tag, []).append(line.line_num)
     if problems:
@@ -1048,7 +1073,7 @@ def _value_tokens(line: WCYLine) -> set[str]:
     notations as whole interval tokens (`11..14`, `10..2e1`, `0x10..0x20`, with
     unary `+` normalized consistently across endpoints), preserving `379/379`
     `data_v2` pass invariance on observed intervals such as `b1_0005` line 30
-    (`. payback_quarters=11..14  from=28,29`, tracked for v2.2 alongside
+    (`. payback_quarters=11..14  from=28,29`, tracked for follow-up alongside
     `a_0170_v1_020_2`).
     """
     toks: set[str] = set()
@@ -1421,8 +1446,8 @@ def _lines_containing(
     sibling `<tag>=...` line in `a_0465_v1_027_8` L19..L23 are excluded, while
     cited/independent `resolve.why` rationales and `lvl[1-9][0-9]*` tower target tokens in
     `b2_0013` L27 `basis=lvl2` -> L19 `resolve demand_49_lvl2_admissible` plus `conf=`/`conf_range=`
-    tokens in `a_0170_v1_020_2` remain checked in v2.1.2 to preserve `379/379` `data_v2`
-    and the locked `356/901` regression vector, tracked for v2.2 alongside `b1_0005` L30).
+    tokens in `a_0170_v1_020_2` remain checked to preserve `379/379` `data_v2`
+    and the locked `356/901` regression vector, tracked for follow-up alongside `b1_0005` L30).
     """
     if type(before) is not int:
         raise ValueError("before must be an exact int")

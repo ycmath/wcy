@@ -1,7 +1,7 @@
 """Kernel <-> gate alignment for G3 (conflict discipline) and G6 (single post-render chokepoint).
 
 Covers:
-  * G3 first-onset alignment + G3-RECONFLICT characterization (deferred to v2.2)
+  * G3 alignment + G3-RECONFLICT enforcement (v2.2.0) across kernel and gates
   * All 10 G6 bypass slots closed atomically before Session state mutation
   * Direct non-merge activation of the post-render chokepoint (quoted nullish/deletion tokens)
   * Per-field typed input contract (free scalars vs identifiers/provenance vs numeric conf/conf_range)
@@ -17,6 +17,7 @@ import os
 import pathlib
 import pickle
 import random
+import re
 import sys
 import time
 import unittest
@@ -81,7 +82,7 @@ class TestImportShadowGuard(unittest.TestCase):
         root_path = pathlib.Path(ROOT).resolve()
         self.assertTrue(k_path.is_relative_to(root_path), str(k_path))
         self.assertTrue(g_path.is_relative_to(root_path), str(g_path))
-        self.assertEqual(K.__version__, "2.1.2")
+        self.assertEqual(K.__version__, "2.2.0")
 
 
 class TestG3AlignmentAndCharacterization(unittest.TestCase):
@@ -105,18 +106,754 @@ class TestG3AlignmentAndCharacterization(unittest.TestCase):
         ok, failed = doc_passes(s)
         self.assertTrue(ok, failed)
 
-    def test_g3_reconflict_characterization_v2_2_ticket(self):
-        """KNOWN-ISSUE G3-RECONFLICT (v2.2): post-resolution re-conflict matches gates.g3_con_discipline."""
+    def test_g3_reconflict_post_resolve_and_triple_cycle(self):
+        """G3-RECONFLICT (v2.2.0): post-closure re-conflicts stay open across resolve, retract, and triple cycles."""
         s = K.Session()
         o1 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "source": "chart"})
         o2 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "pharmacy"})
         s.apply({"op": "resolve", "tag": "dose", "to": "T", "evidence": [o1, o2], "why": "pharmacy_typo"})
-        s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "audit"})
-        self.assertEqual(s.state("dose"), "C")
+        # Same-polarity or ^U observation after resolve does NOT re-conflict:
+        s.apply({"op": "observe", "tag": "dose", "value": "10mg", "source": "nurse"})
+        s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "U", "source": "review"})
+        self.assertEqual(s.state("dose"), "T")
         self.assertNotIn("dose", s.open_obligations()["open_con"])
+
+        # Cycle 1 -> re-conflict via opposing F rail:
+        o3 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "audit"})
+        self.assertEqual(s.state("dose"), "C")
+        self.assertIn("dose", s.open_obligations()["open_con"])
+        g3_mid, g3_msg = gates.g3_con_discipline(s.render(), s.kind)
+        self.assertFalse(g3_mid)
+        self.assertIn("dose@6", g3_msg)
+        with self.assertRaises(K.KernelError) as cm1:
+            s.close()
+        self.assertEqual(cm1.exception.code, K.E_OPEN_CON)
+
+        # Cycle 2: resolve to F, then re-conflict via T rail:
+        s.apply({"op": "resolve", "tag": "dose", "to": "F", "evidence": [o3], "why": "audit_confirms_absent"})
+        self.assertNotIn("dose", s.open_obligations()["open_con"])
+        o4 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "source": "recheck"})
+        self.assertEqual(s.state("dose"), "C")
+        self.assertIn("dose", s.open_obligations()["open_con"])
+        self.assertFalse(gates.g3_con_discipline(s.render(), s.kind)[0])
+
+        # Cycle 3: close via obstruct, then re-conflict via retract (F):
+        s.apply({"op": "obstruct", "tag": "dose", "evidence": [o3, o4], "note": "awaiting_prescriber"})
+        self.assertNotIn("dose", s.open_obligations()["open_con"])
+        o5 = s.apply({"op": "retract", "tag": "dose", "value": "10mg", "evidence": [o4], "source": "prescriber"})
+        self.assertIn("dose", s.open_obligations()["open_con"])
+        self.assertFalse(gates.g3_con_discipline(s.render(), s.kind)[0])
+        with self.assertRaises(K.KernelError) as cm2:
+            s.close()
+        self.assertEqual(cm2.exception.code, K.E_OPEN_CON)
+
+        # Final closure strictly after cycle 3 settles everything cleanly:
+        s.apply({"op": "resolve", "tag": "dose", "to": "F", "evidence": [o5], "why": "prescriber_confirmed_stop"})
         s.close()
         ok, failed = doc_passes(s)
         self.assertTrue(ok, failed)
+
+        # Explicit ^C infer after resolve also re-opens:
+        sc = K.Session()
+        c1 = sc.apply({"op": "observe", "tag": "dx", "value": "flu", "source": "clinic"})
+        c2 = sc.apply({"op": "observe", "tag": "dx", "value": "flu", "rail_hint": "F", "source": "lab"})
+        sc.apply({"op": "resolve", "tag": "dx", "to": "T", "evidence": [c1, c2], "why": "rapid_test_false_neg"})
+        c3 = sc.apply({"op": "infer", "tag": "dx", "value": "equivocal", "rail_hint": "C", "evidence": [c2]})
+        self.assertIn("dx", sc.open_obligations()["open_con"])
+        self.assertFalse(gates.g3_con_discipline(sc.render(), sc.kind)[0])
+        sc.apply({"op": "obstruct", "tag": "dx", "evidence": [c3], "note": "pcr_pending"})
+        sc.close()
+        self.assertTrue(doc_passes(sc)[0])
+
+    def test_g3_reconflict_repeated_assertions_preserve_open_onset(self):
+        """Repeated assertions in an already-open conflict preserve its episode onset."""
+        s = K.Session()
+        o1 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "source": "a"})
+        o2 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "b"})
+        o3 = s.apply({"op": "observe", "tag": "dose", "value": "20mg", "source": "c"})
+        self.assertEqual(s._con_first["dose"], 1)
+        g_ok, g_msg = gates.g3_con_discipline(s.render(), s.kind)
+        self.assertFalse(g_ok)
+        self.assertIn("dose@2", g_msg)
+        s.apply({"op": "resolve", "tag": "dose", "to": "T", "evidence": [o1, o2, o3], "why": "chart_verified"})
+        self.assertNotIn("dose", s.open_obligations()["open_con"])
+
+        # Re-conflict at line 5 (op_idx=4), followed by another assertion at line 6 (op_idx=5):
+        o4 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "d"})
+        o5 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "source": "e"})
+        self.assertEqual(s._con_first["dose"], 4)
+        g2_ok, g2_msg = gates.g3_con_discipline(s.render(), s.kind)
+        self.assertFalse(g2_ok)
+        self.assertIn("dose@5", g2_msg)
+        s.apply({"op": "resolve", "tag": "dose", "to": "T", "evidence": [o4, o5], "why": "reconfirmed"})
+        s.close()
+        self.assertTrue(doc_passes(s)[0])
+
+    def test_g3_reconflict_after_obstruction_truth_rail_vs_void(self):
+        """Post-obstruction T/F/C assertions reopen G3 while ?tag and ^U restatements stay closed."""
+        for label, re_op in (
+            ("truth_T", {"op": "observe", "tag": "dose", "value": "10mg", "source": "recheck"}),
+            ("refute_F", {"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "audit"}),
+            ("explicit_C", {"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "C", "source": "audit"}),
+            ("retract_F", {"op": "retract", "tag": "dose", "value": "10mg", "source": "pharmacy"}),
+        ):
+            with self.subTest(case=label):
+                s = K.Session()
+                o1 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "source": "chart"})
+                o2 = s.apply({"op": "observe", "tag": "dose", "value": "10mg", "rail_hint": "F", "source": "lab"})
+                s.apply({"op": "obstruct", "tag": "dose", "evidence": [o1, o2], "note": "stuck"})
+                self.assertEqual(s.state("dose"), "C")
+                self.assertEqual(s.open_obligations()["open_con"], [])
+                o3 = s.apply(re_op)
+                self.assertIn("dose", s.open_obligations()["open_con"])
+                g_ok, g_msg = gates.g3_con_discipline(s.render(), s.kind)
+                self.assertFalse(g_ok, g_msg)
+                self.assertIn("dose@4", g_msg)
+                with self.assertRaises(K.KernelError) as cm:
+                    s.close()
+                self.assertEqual(cm.exception.code, K.E_OPEN_CON)
+                s.apply({"op": "obstruct", "tag": "dose", "evidence": [o3], "note": "still_blocked"})
+                s.close()
+                self.assertTrue(doc_passes(s)[0])
+
+        # Scenario: two contradicting T/F assertions after obstruction MUST require closure:
+        s_pair = K.Session()
+        p1 = s_pair.apply({"op": "observe", "tag": "x", "value": "v1", "source": "s1"})
+        p2 = s_pair.apply({"op": "observe", "tag": "x", "value": "v1", "rail_hint": "F", "source": "s2"})
+        s_pair.apply({"op": "obstruct", "tag": "x", "evidence": [p1, p2], "note": "held"})
+        p3 = s_pair.apply({"op": "observe", "tag": "x", "value": "v2", "source": "s3"})
+        p4 = s_pair.apply({"op": "observe", "tag": "x", "value": "v2", "rail_hint": "F", "source": "s4"})
+        self.assertIn("x", s_pair.open_obligations()["open_con"])
+        self.assertFalse(gates.g3_con_discipline(s_pair.render(), s_pair.kind)[0])
+        s_pair.apply({"op": "resolve", "tag": "x", "to": "F", "evidence": [p3, p4], "why": "resolved_final"})
+        s_pair.close()
+        self.assertTrue(doc_passes(s_pair)[0])
+
+        # Negative control: rail_hint="U" after obstruction does NOT reopen conflict:
+        s_u = K.Session()
+        u1 = s_u.apply({"op": "observe", "tag": "x", "value": "v1", "source": "s1"})
+        u2 = s_u.apply({"op": "observe", "tag": "x", "value": "v1", "rail_hint": "F", "source": "s2"})
+        s_u.apply({"op": "obstruct", "tag": "x", "evidence": [u1, u2], "note": "held"})
+        s_u.apply({"op": "observe", "tag": "x", "value": "unknown_still", "rail_hint": "U", "source": "note"})
+        self.assertEqual(s_u.open_obligations()["open_con"], [])
+        s_u.close()
+        self.assertTrue(doc_passes(s_u)[0])
+
+    def test_g3_reconflict_merge_and_setstate_parity(self):
+        """Merge pre/post-section conflicts, pickle round-trips, and legacy d945874 restoration obey G3-RECONFLICT."""
+        # 1. doc_a closes conflict via resolve; merge emits ^C in # --- merged --- requiring post-merge closure:
+        sm = K.Session(kind="b1")
+        m1 = sm.apply({
+            "op": "merge",
+            "doc_a": ". x=1  from=sa\n. x!=1  from=sa\n: resolve x  was=C  now=T  from=1,2  why=fixed",
+            "doc_b": ". peer=ok  from=sb",
+        })
+        self.assertEqual(sm.open_obligations()["open_con"], ["x"])
+        self.assertFalse(gates.g3_con_discipline(sm.render(), sm.kind)[0])
+        # Unpickle while open must preserve open_con and fail close():
+        sm_unp = pickle.loads(pickle.dumps(sm))
+        self.assertEqual(sm_unp.open_obligations()["open_con"], ["x"])
+        self.assertEqual(snapshot_session_state(sm), snapshot_session_state(sm_unp))
+        with self.assertRaises(K.KernelError) as cm_m:
+            sm_unp.close()
+        self.assertEqual(cm_m.exception.code, K.E_OPEN_CON)
+
+        # Resolve post-merge, then re-conflict post-merge, check pickle again, then close:
+        sm.apply({"op": "resolve", "tag": "x", "to": "T", "evidence": [m1], "why": "merged_confirmed"})
+        self.assertEqual(sm.open_obligations()["open_con"], [])
+        m2 = sm.apply({"op": "observe", "tag": "x", "value": "1", "rail_hint": "F", "source": "audit"})
+        self.assertEqual(sm.open_obligations()["open_con"], ["x"])
+        self.assertFalse(gates.g3_con_discipline(sm.render(), sm.kind)[0])
+        sm_unp2 = pickle.loads(pickle.dumps(sm))
+        self.assertEqual(snapshot_session_state(sm), snapshot_session_state(sm_unp2))
+        sm_unp2.apply({"op": "obstruct", "tag": "x", "evidence": [m2], "note": "post_merge_blocked"})
+        sm_unp2.close()
+        self.assertTrue(doc_passes(sm_unp2)[0])
+        sm_unp3 = pickle.loads(pickle.dumps(sm_unp2))
+        self.assertTrue(doc_passes(sm_unp3)[0])
+        self.assertEqual(snapshot_session_state(sm_unp2), snapshot_session_state(sm_unp3))
+
+        # 2. doc_a resolves x cleanly; conflict happens inside doc_b after resolution -> still stays open:
+        sm_pre = K.Session(kind="b1")
+        m_pre = sm_pre.apply({
+            "op": "merge",
+            "doc_a": ". x=1  from=sa\n. x!=1  from=sa\n: resolve x  was=C  now=T  from=1,2  why=fixed",
+            "doc_b": ". x!=2  from=sb",
+        })
+        self.assertEqual(sm_pre.open_obligations()["open_con"], ["x"])
+        sm_pre.apply({"op": "resolve", "tag": "x", "to": "F", "evidence": [m_pre], "why": "sb_wins"})
+        sm_pre.close()
+        self.assertTrue(doc_passes(sm_pre)[0])
+
+        # 3. Legacy d945874 session state carrying stale pre-v2.2 _con_since/_closed_at across C -> resolve -> C
+        #    recomputes G3-RECONFLICT onset during __setstate__ and refuses to close:
+        em0 = K._Emitted.__new__(K._Emitted)
+        em0.__setstate__({"kind": "observe", "anchor": "#o1", "fields": {"tag": "dose", "value": "10", "rail": "T", "source": "s1", "evidence": ()}, "lvl": 1, "line_num": None})
+        em1 = K._Emitted.__new__(K._Emitted)
+        em1.__setstate__({"kind": "observe", "anchor": "#o2", "fields": {"tag": "dose", "value": "10", "rail": "F", "source": "s2", "evidence": ()}, "lvl": 1, "line_num": None})
+        em2 = K._Emitted.__new__(K._Emitted)
+        em2.__setstate__({"kind": "resolve", "anchor": "#r1", "fields": {"tag": "dose", "was": "C", "now": "T", "evidence": ("#o1", "#o2"), "why": "ok"}, "lvl": 1, "line_num": None})
+        em3 = K._Emitted.__new__(K._Emitted)
+        em3.__setstate__({"kind": "observe", "anchor": "#o3", "fields": {"tag": "dose", "value": "10", "rail": "F", "source": "s3", "evidence": ()}, "lvl": 1, "line_num": None})
+        leg_reconf = {
+            "doc_id": "leg_reconf",
+            "kind": "meta",
+            "schema_name": "doc",
+            "ops": [em0, em1, em2, em3],
+            "_joined": {},
+            "_per_level": {},
+            "_counters": {"observe": 3, "resolve": 1},
+            "_anchors": {"#o1": 0, "#o2": 1, "#r1": 2, "#o3": 3},
+            "_tag_seen": {},
+            "_con_since": {"dose": 1},
+            "_void_since": {},
+            "_closed_at": {"dose": 2},
+            "_events": [],
+            "_defining": {},
+            "_schema_fields": [],
+            "_merge_sections": None,
+            "_closed": False,
+        }
+        s_leg = K.Session.__new__(K.Session)
+        s_leg.__setstate__(leg_reconf)
+        self.assertEqual(s_leg.open_obligations()["open_con"], ["dose"])
+        self.assertEqual(s_leg._con_first["dose"], 3)
+        with self.assertRaises(K.KernelError) as cm_leg:
+            s_leg.close()
+        self.assertEqual(cm_leg.exception.code, K.E_OPEN_CON)
+
+        # 3b. Closed (_closed=True) v2.1.x pickle with unresolved re-conflict fails closed in __setstate__
+        #     with E_OPEN_CON, and recovers when restored with _closed=False and closed explicitly:
+        leg_reconf_closed = copy.deepcopy(leg_reconf)
+        leg_reconf_closed["_closed"] = True
+        s_leg_c = K.Session.__new__(K.Session)
+        with self.assertRaises(K.KernelError) as cm_leg_c:
+            s_leg_c.__setstate__(leg_reconf_closed)
+        self.assertEqual(cm_leg_c.exception.code, K.E_OPEN_CON)
+        leg_reconf_mig = copy.deepcopy(leg_reconf_closed)
+        leg_reconf_mig["_closed"] = False
+        s_mig = K.Session.__new__(K.Session)
+        s_mig.__setstate__(leg_reconf_mig)
+        self.assertEqual(s_mig.open_obligations()["open_con"], ["dose"])
+        s_mig.apply({"op": "resolve", "tag": "dose", "to": "T", "evidence": ["#o3"], "why": "migrated"})
+        s_mig.close()
+        self.assertTrue(doc_passes(s_mig)[0])
+
+        # 3c. Legacy d945874 merge-reconflict state (without _b_from_rebased / _merge_tag_lines / _con_first /
+        #     _con_last_closed): doc_a resolves dose, # --- merged --- stays CON (and/or post-merge op
+        #     re-conflicts after post-merge resolve); stale _closed_at ignores re-conflict, so __setstate__
+        #     fails closed when _closed=True and reconstructs open_con when _closed=False:
+        em_m_rc = K._Emitted.__new__(K._Emitted)
+        em_m_rc.__setstate__({"kind": "merge", "anchor": "#m1", "fields": {"n_tags": 2}, "lvl": 1, "line_num": None})
+        em_m_r1 = K._Emitted.__new__(K._Emitted)
+        em_m_r1.__setstate__({"kind": "resolve", "anchor": "#r1", "fields": {"tag": "dose", "was": "C", "now": "T", "evidence": ("#m1",), "why": "post_merge_fix"}, "lvl": 1, "line_num": None})
+        em_m_o2 = K._Emitted.__new__(K._Emitted)
+        em_m_o2.__setstate__({"kind": "observe", "anchor": "#o1", "fields": {"tag": "dose", "value": "10", "rail": "F", "source": "s4", "evidence": ()}, "lvl": 1, "line_num": None})
+        leg_merge_reconf_base = {
+            "doc_id": "leg_merge_reconf",
+            "kind": "b1",
+            "schema_name": "doc",
+            "ops": [em_m_rc, em_m_r1, em_m_o2],
+            "_joined": {},
+            "_per_level": {},
+            "_counters": {"merge": 1, "resolve": 1, "observe": 1},
+            "_anchors": {"#m1": 0, "#r1": 1, "#o1": 2},
+            "_tag_seen": {},
+            "_con_since": {"dose": 0},
+            "_void_since": {},
+            "_closed_at": {"dose": 1},
+            "_events": [],
+            "_defining": {},
+            "_schema_fields": [],
+            "_merge_sections": (
+                ". dose=10  from=s1\n. dose=10^F  from=s2\n: resolve dose  was=C  now=T  from=1,2  why=pre",
+                ". peer=ok  from=sb",
+                ". dose=merged^C\n. peer=merged^T",
+            ),
+            "_closed": True,
+        }
+        s_lm_closed = K.Session.__new__(K.Session)
+        with self.assertRaises(K.KernelError) as cm_lm_c:
+            s_lm_closed.__setstate__(copy.deepcopy(leg_merge_reconf_base))
+        self.assertEqual(cm_lm_c.exception.code, K.E_OPEN_CON)
+        leg_merge_reconf_open = copy.deepcopy(leg_merge_reconf_base)
+        leg_merge_reconf_open["_closed"] = False
+        s_lm_open = K.Session.__new__(K.Session)
+        s_lm_open.__setstate__(leg_merge_reconf_open)
+        self.assertEqual(s_lm_open.open_obligations()["open_con"], ["dose"])
+        self.assertEqual(s_lm_open._con_first["dose"], 2)
+        s_lm_open.apply({"op": "obstruct", "tag": "dose", "evidence": ["#o1"], "note": "post_merge_reconf_blocked"})
+        s_lm_open.close()
+        self.assertTrue(doc_passes(s_lm_open)[0])
+
+    def test_g3_reconflict_surface_gate_edge_cases(self):
+        """Raw surface gates.g3_con_discipline edge cases match kernel G3-RECONFLICT."""
+        bad_resolve_reconf = (
+            ". x=1  from=sa\n"
+            ". x!=1  from=sa\n"
+            ": resolve x  was=C  now=T  from=1,2  why=ok\n"
+            ". x!=2  from=sb"
+        )
+        ok1, msg1 = gates.g3_con_discipline(bad_resolve_reconf, "meta")
+        self.assertFalse(ok1)
+        self.assertIn("x@4", msg1)
+
+        bad_invalid_second_closure = (
+            ". x=1  from=sa\n"
+            ". x!=1  from=sa\n"
+            ": resolve x  was=C  now=T  from=1,2  why=ok\n"
+            ". x!=2  from=sb\n"
+            ": resolve x  was=U  now=T  from=4  why=wrong_was"
+        )
+        ok2, msg2 = gates.g3_con_discipline(bad_invalid_second_closure, "meta")
+        self.assertFalse(ok2)
+        self.assertIn("x@4", msg2)
+
+        good_obs_restated_void = (
+            ". x=1  from=sa\n"
+            ". x!=1  from=sa\n"
+            ": ?x  hint=check\n"
+            "! obstruction x  from=1,2  note=stuck\n"
+            ": ?x  hint=still_stuck"
+        )
+        self.assertTrue(gates.g3_con_discipline(good_obs_restated_void, "meta")[0])
+
+        bad_obs_reassert = (
+            ". x=1  from=sa\n"
+            ". x!=1  from=sa\n"
+            "! obstruction x  from=1,2  note=stuck\n"
+            ". x=1  from=sb"
+        )
+        ok3, msg3 = gates.g3_con_discipline(bad_obs_reassert, "meta")
+        self.assertFalse(ok3)
+        self.assertIn("x@4", msg3)
+
+        good_triple = (
+            ". x=1  from=sa\n"
+            ". x!=1  from=sa\n"
+            ": resolve x  was=C  now=T  from=1,2  why=c1\n"
+            ". x^C  from=3\n"
+            "! obstruction x  from=4  note=c2\n"
+            ". x!=2  from=sb\n"
+            ": resolve x  was=C  now=F  from=6  why=c3"
+        )
+        self.assertTrue(gates.g3_con_discipline(good_triple, "meta")[0])
+
+        # Genuine eligible same-line explicit ^C on resolve (onset == t_c) remains open (< t_c settles prior lines only):
+        same_ln_c = ". x=1  from=sa\n. x!=1  from=sa\n: resolve x  was=C  now=T  from=1,2  why=ok^C"
+        ok_sl, msg_sl = gates.g3_con_discipline(same_ln_c, "meta")
+        self.assertFalse(ok_sl)
+        self.assertIn("why@3", msg_sl)
+        self.assertNotIn("x@", msg_sl)
+
+        # Explicit ^C only applies to . / : lines (_gate_rail_slots ignores ! / > / ~):
+        for non_ev_c in ("! warn x^C  from=sa", "> act x^C", "~ schema s  fields=a^C"):
+            self.assertTrue(gates.g3_con_discipline(non_ev_c, "meta")[0], non_ev_c)
+
+    def test_property_g3_reconflict_stepwise_parity_fuzz(self):
+        """Step-by-step fuzz with interleaved resolve/obstruct/merge verifies Kernel == G3-RECONFLICT."""
+        def _kernel_open_con_pairs(sess: K.Session) -> list[tuple[str, int]]:
+            n_ab = 0
+            if sess._merge_sections is not None:
+                n_ab = (
+                    len(K._parse_flat_wcy(sess._merge_sections[0]))
+                    + len(K._parse_flat_wcy(sess._merge_sections[1]))
+                )
+            pairs: list[tuple[str, int]] = []
+            for tag_k, pos_k in sess._con_first.items():
+                c_k = sess._closed_at.get(tag_k)
+                if c_k is None or c_k <= pos_k:
+                    if pos_k < 0:
+                        ln_num = n_ab + 1 + pos_k
+                    elif pos_k == 0 and sess._merge_tag_lines is not None and tag_k in sess._merge_tag_lines:
+                        ln_num = sess._merge_tag_lines[tag_k]
+                    else:
+                        ln_num = sess.ops[pos_k].line_num
+                    pairs.append((tag_k, ln_num))
+            return sorted(pairs)
+
+        # 1-op merge with pre-merge source conflict uses negative _con_first without IndexError:
+        s_neg = K.Session(kind="b1")
+        s_neg.apply({"op": "merge", "doc_a": ". xx=1  from=sa\n. xx!=1  from=sa\n", "doc_b": ". xx=1  from=sb"})
+        self.assertEqual(s_neg._con_first, {"xx": -2})
+        self.assertEqual(_kernel_open_con_pairs(s_neg), [("xx", 2)])
+
+        # 1-op merge where # --- merged --- tag xx is at index 1 (line 5) maps pos_k == 0 via _merge_tag_lines:
+        s_m5 = K.Session(kind="b1")
+        s_m5.apply({
+            "op": "merge",
+            "doc_a": ". xx=v^C  from=sa\n: resolve xx  was=C  now=T  why=ok  from=1",
+            "doc_b": ". a=v  from=sb",
+        })
+        self.assertEqual(s_m5._con_first, {"xx": 0})
+        self.assertEqual(_kernel_open_con_pairs(s_m5), [("xx", 5)])
+        self.assertIn("xx@5", gates.g3_con_discipline(s_m5.render(), s_m5.kind)[1])
+
+        tags_pool = ["alpha", "beta", "gamma"]
+        for seed in range(60):
+            rng = random.Random(20_000 + seed)
+            s = K.Session()
+            anchors: list[str] = []
+            if seed % 3 == 0:
+                m_anc = s.apply({
+                    "op": "merge",
+                    "doc_a": ". alpha=va  from=sa\n. alpha!=va  from=sa\n: resolve alpha  was=C  now=T  from=1,2  why=pre",
+                    "doc_b": ". beta=vb  from=sb",
+                })
+                anchors.append(m_anc)
+            for step_i in range(14):
+                t = rng.choice(tags_pool)
+                lvl = rng.choice([1, 2])
+                act_kind = rng.choice(["observe", "observe", "infer", "retract", "query", "resolve", "obstruct"])
+                try:
+                    if act_kind == "observe":
+                        anchors.append(s.apply({
+                            "op": "observe",
+                            "tag": t,
+                            "value": f"v_{chr(97 + step_i)}",
+                            "rail_hint": rng.choice(["T", "F", "U", "C"]),
+                            "source": "sensor",
+                            "lvl": lvl,
+                        }))
+                    elif act_kind == "infer" and anchors:
+                        anchors.append(s.apply({
+                            "op": "infer",
+                            "tag": t,
+                            "value": f"inf_{chr(97 + step_i)}",
+                            "rail_hint": rng.choice(["T", "F", "C"]),
+                            "evidence": [rng.choice(anchors)],
+                            "lvl": lvl,
+                        }))
+                    elif act_kind == "retract" and anchors:
+                        anchors.append(s.apply({
+                            "op": "retract",
+                            "tag": t,
+                            "value": f"ret_{chr(97 + step_i)}",
+                            "evidence": [rng.choice(anchors)],
+                            "lvl": lvl,
+                        }))
+                    elif act_kind == "query":
+                        anchors.append(s.apply({"op": "query", "tag": t, "hint": f"h_{chr(97 + step_i)}"}))
+                    elif act_kind == "resolve" and anchors and s.state(t) in ("U", "C"):
+                        anchors.append(s.apply({
+                            "op": "resolve",
+                            "tag": t,
+                            "to": rng.choice(["T", "F"]),
+                            "evidence": [rng.choice(anchors)],
+                            "why": f"w_{chr(97 + step_i)}",
+                            "lvl": lvl,
+                        }))
+                    elif act_kind == "obstruct" and anchors:
+                        anchors.append(s.apply({
+                            "op": "obstruct",
+                            "tag": t,
+                            "evidence": [rng.choice(anchors)],
+                            "note": f"n_{chr(97 + step_i)}",
+                        }))
+                except K.KernelError:
+                    pass
+                if s.ops:
+                    ren_step = s.render()
+                    g3_step, g3_detail = gates.g3_con_discipline(ren_step, s.kind)
+                    kernel_open_pairs = _kernel_open_con_pairs(s)
+                    gate_open_pairs = (
+                        []
+                        if g3_step
+                        else sorted((tg, int(ln_s)) for tg, ln_s in re.findall(r"([A-Za-z_]\w*)@(\d+)", g3_detail))
+                    )
+                    self.assertEqual(
+                        s.open_obligations()["open_con"],
+                        [t_k for t_k, _ in kernel_open_pairs],
+                        f"seed={seed} step={step_i} open_con mismatch",
+                    )
+                    self.assertEqual(
+                        kernel_open_pairs,
+                        gate_open_pairs,
+                        f"seed={seed} step={step_i} kernel={kernel_open_pairs} g3={g3_detail}\n{ren_step}",
+                    )
+            if not anchors:
+                anchors.append(s.apply({"op": "observe", "tag": "alpha", "value": "init", "source": "sensor"}))
+            for ctag in list(s.open_obligations()["open_con"]):
+                if s.state(ctag) in ("C", "U"):
+                    anchors.append(s.apply({"op": "resolve", "tag": ctag, "to": "T", "evidence": [anchors[0]], "why": "final_c"}))
+                else:
+                    anchors.append(s.apply({"op": "obstruct", "tag": ctag, "evidence": [anchors[0]], "note": "final_obs"}))
+            for vtag in list(s.open_obligations()["open_void"]):
+                anchors.append(s.apply({"op": "obstruct", "tag": vtag, "evidence": [anchors[0]], "note": "final_v"}))
+            self.assertEqual(s.open_obligations(), {"open_con": [], "open_void": []})
+            s_unp = pickle.loads(pickle.dumps(s))
+            self.assertEqual(snapshot_session_state(s), snapshot_session_state(s_unp))
+            s.close()
+            ok, failed = doc_passes(s)
+            self.assertTrue(ok, f"seed={seed} failed={failed}\n{s.render()}")
+            s_unp.close()
+            self.assertEqual(snapshot_session_state(s), snapshot_session_state(s_unp))
+
+    def test_b1_b2_b3_closure_and_cf_alignment_guards(self):
+        """Regression suite for B1 (unbalanced quotes), B2 (Cf+ws alignment), and B3 (conf rail suffix smuggling)."""
+        p_con = ". a=1  from=sa\n. x=1  from=sa\n. x!=1  from=sa\n. b=1  from=sa\n"
+
+        # B1: unbalanced double quotes cannot manufacture eligible closures or smuggle slots:
+        b1_cases = [
+            (p_con + '! obstruction x note="held note=bad^F from=4', "G3"),
+            (p_con + ': resolve x was=C now=T from=4 why="held was=U', "G5"),
+            (p_con + '! obstruction x note="held', "G3"),
+        ]
+        for b1_doc, exp_gate in b1_cases:
+            b1_res = gates.run_gates(b1_doc, "meta")
+            self.assertFalse(b1_res["all_pass"], b1_doc)
+            self.assertIn(exp_gate, b1_res["failed"], b1_doc)
+            ln_last = gates.parsed_lines(b1_doc)[-1]
+            self.assertFalse(K.is_valid_closure_record(ln_last, valid_line_nums={1, 2, 3, 4, 5}, sec_lo=1), b1_doc)
+            with self.assertRaises(K.KernelError) as cm_b1_m:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b1_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b1_m.exception.code, K.E_BAD_OP, b1_doc)
+            with self.assertRaises(K.KernelError) as cm_b1_v:
+                K.Session()._verify_rendered_text(b1_doc)
+            self.assertEqual(cm_b1_v.exception.code, K.E_BAD_OP, b1_doc)
+        # Balanced control passes closure validation (invalid note=bad^F fails G3/G7; valid balanced passes):
+        bal_good = p_con + '! obstruction x note="held"  from=2,3'
+        self.assertTrue(gates.run_gates(bal_good, "meta")["all_pass"])
+
+        # B2: Unicode Cf + whitespace before from=/conf=/conf_range=/hint= stays slot-aligned everywhere:
+        t2_res_null = p_con + ": resolve x was=C now=T from=2,3 \u200b\tfrom=99 why=none"
+        t2_res_ref = p_con + ": resolve x was=C now=T from=2,3 \u200b\tfrom=99 why=ok"
+        for t2_r in (t2_res_null, t2_res_ref):
+            ln2 = gates.parsed_lines(t2_r)[-1]
+            self.assertEqual(len(ln2.slots), len(K._raw_slot_tokens(ln2)), t2_r)
+            self.assertIn(99, ln2.from_refs, t2_r)
+            self.assertFalse(K.is_valid_closure_record(ln2, valid_line_nums={1, 2, 3, 4, 5}, sec_lo=1), t2_r)
+            res2 = gates.run_gates(t2_r, "meta")
+            for g_req in ("G3", "G5", "G9"):
+                self.assertIn(g_req, res2["failed"], (t2_r, res2))
+        t2_conf_null = ". \u200b\tconf=0.8 x=none"
+        ln2_c = gates.parsed_lines(t2_conf_null)[-1]
+        self.assertEqual(len(ln2_c.slots), len(K._raw_slot_tokens(ln2_c)))
+        self.assertEqual(K._raw_conf_tokens(ln2_c), [("conf", "0.8")])
+        self.assertIn("G6", gates.run_gates(t2_conf_null, "meta")["failed"])
+        with self.assertRaises(K.KernelError) as cm_v2:
+            K.Session()._verify_rendered_text(t2_conf_null)
+        self.assertEqual(cm_v2.exception.code, K.E_NULL_VALUE)
+        with self.assertRaises(K.KernelError) as cm_m2a:
+            K.Session(kind="b1").apply({"op": "merge", "doc_a": t2_res_ref, "doc_b": ". y=v  from=sb"})
+        self.assertEqual(cm_m2a.exception.code, K.E_BAD_OP)
+        t2_res_ref_nocf = p_con + ": resolve x was=C now=T from=2,3 \tfrom=99 why=ok"
+        with self.assertRaises(K.KernelError) as cm_m2a_anc:
+            K.Session(kind="b1").apply({"op": "merge", "doc_a": t2_res_ref_nocf, "doc_b": ". y=v  from=sb"})
+        self.assertEqual(cm_m2a_anc.exception.code, K.E_BAD_ANCHOR)
+        with self.assertRaises(K.KernelError) as cm_m2b:
+            K.Session(kind="b1").apply({"op": "merge", "doc_a": t2_conf_null, "doc_b": ". y=v  from=sb"})
+        self.assertEqual(cm_m2b.exception.code, K.E_NULL_VALUE)
+        self.assertFalse(K.has_valid_void_hint(gates.parsed_lines(": ?q \u200b\thint=none")[0]))
+
+        # B3: conf=/conf_range= with ^F/^U/^C rail suffixes fail closure validation, gates, and Session.merge:
+        b3_cases = [
+            (p_con + "! obstruction x conf=0.9^F from=2,3", {"G3", "G7"}),
+            (p_con + ": resolve x was=C now=T from=2,3 why=ok conf=0.9^U", {"G3", "G5"}),
+            (p_con + "! obstruction x conf_range=0..1^C from=2,3", {"G3", "G7"}),
+            (": ?q  hint=h\n! obstruction q  conf_range=0..1^C  from=1", {"G4", "G7"}),
+            (": ?q  hint=h  conf_range=0..1^C\n! obstruction q  from=1", {"G7"}),
+            (". x=1  conf=0.9^F  from=sa", {"G7"}),
+            (". x=1  conf=0.9^C  from=sa", {"G7"}),
+        ]
+        for b3_doc, exp_gset in b3_cases:
+            b3_res = gates.run_gates(b3_doc, "meta")
+            self.assertFalse(b3_res["all_pass"], b3_doc)
+            self.assertTrue(exp_gset.issubset(set(b3_res["failed"])), (b3_doc, b3_res["failed"]))
+            if len(b3_doc.splitlines()) > 1 and "conf" in b3_doc.splitlines()[-1]:
+                self.assertFalse(
+                    K.is_valid_closure_record(gates.parsed_lines(b3_doc)[-1], valid_line_nums={1, 2, 3, 4, 5}, sec_lo=1),
+                    b3_doc,
+                )
+            with self.assertRaises(K.KernelError) as cm_b3:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b3_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b3.exception.code, K.E_BAD_OP, b3_doc)
+
+    def test_b4_to_b8_and_conforms_reconflict_closures(self):
+        """Regression suite for v2 audit blockers B4-B8 and test_authoring.conforms G3-RECONFLICT."""
+        c_line = ". x=v^C  from=s\n"
+        r_pre = c_line + ": resolve x  was=C  now=T  why=ok "
+        q_pre = ": ?q  hint=h\n"
+
+        # B4: context-independent from= payload parsing (fr\u200bom=s never coerces from=\u200b\t1 into [1]):
+        for b4_from in ("from=\u200b\t1 from=s", "from=\u200b\t1 fr\u200bom=s", "fr\u200bom=\u200b\t1 from=s"):
+            b4_doc = r_pre + b4_from
+            self.assertEqual(set(gates.run_gates(b4_doc, "meta")["failed"]), {"G3", "G5", "G9"}, b4_doc)
+            with self.assertRaises(K.KernelError) as cm_b4:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b4_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b4.exception.code, K.E_BAD_OP, b4_doc)
+
+        # B5: Cf/ws before quoted lvl= rejected on resolve/obstruction closures and merge:
+        for b5_doc, exp_g5 in (
+            (r_pre + 'from=1 lvl="1"', {"G3", "G5"}),
+            (r_pre + 'from=1 lvl=\u200b\t"1"', {"G3", "G5"}),
+            (c_line + '! obstruction x lvl=\u200b\t"1" note=n', {"G3"}),
+            (q_pre + '! obstruction q lvl=\u200b\t"1" note=n', {"G4"}),
+        ):
+            b5_res = gates.run_gates(b5_doc, "meta")
+            self.assertFalse(b5_res["all_pass"], b5_doc)
+            self.assertTrue(exp_g5.issubset(set(b5_res["failed"])), (b5_doc, b5_res["failed"]))
+            with self.assertRaises(K.KernelError) as cm_b5:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b5_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b5.exception.code, K.E_BAD_OP, b5_doc)
+
+        # B6: whitespace/Cf before '=' or '!=' on reserved bookkeeping slots (from/conf/conf_range) rejected:
+        for b6_doc, exp_g6 in (
+            (r_pre + "from=1 fr\u200bom\t=99", {"G3", "G5"}),
+            (r_pre + "from=1 from\t=99", {"G3", "G5"}),
+            (c_line + "! obstruction x co\u200bnf\t=0.9^T", {"G3"}),
+            (c_line + "! obstruction x conf_range\u200b\u00a0=2..1", {"G3"}),
+            (q_pre + "! unresolved q co\u200bnf\t=0.9^T", {"G4"}),
+            (q_pre + "! unresolved q from\t=99", {"G4"}),
+        ):
+            b6_res = gates.run_gates(b6_doc, "meta")
+            self.assertFalse(b6_res["all_pass"], b6_doc)
+            self.assertTrue(exp_g6.issubset(set(b6_res["failed"])), (b6_doc, b6_res["failed"]))
+            with self.assertRaises(K.KernelError) as cm_b6:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b6_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b6.exception.code, K.E_BAD_OP, b6_doc)
+
+        # B7: unbalanced double quotes rejected in G4 tail-marker lines and has_valid_void_hint:
+        for b7_doc in (
+            q_pre + '! unresolved q note="h note=bad^F from=1',
+            ': ?q hint="h hint=none\n! unresolved q',
+        ):
+            self.assertIn("G4", gates.run_gates(b7_doc, "meta")["failed"], b7_doc)
+            with self.assertRaises(K.KernelError) as cm_b7:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b7_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b7.exception.code, K.E_BAD_OP, b7_doc)
+        self.assertFalse(K.has_valid_void_hint(gates.parsed_lines(': ?q hint="h hint=none')[0]))
+
+        # B8: invalid or rail-suffixed conf=/conf_range= rejected on ALL G4 tail-marker / target= discharge forms:
+        for b8_doc in (
+            q_pre + "! obstruction q conf=0.9^U",
+            q_pre + "! unresolved q conf=0.9^U",
+            q_pre + "! unresolved q conf_range=0..1^U",
+            q_pre + "! obstruction target=q conf=0.9^U",
+            q_pre + "! unresolved q conf=0.9^T",
+        ):
+            self.assertIn("G4", gates.run_gates(b8_doc, "meta")["failed"], b8_doc)
+            with self.assertRaises(K.KernelError) as cm_b8:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b8_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b8.exception.code, K.E_BAD_OP, b8_doc)
+
+        # NB: tests.test_authoring.conforms enforces G3-RECONFLICT (C -> resolve -> C fails):
+        import importlib
+        ta = importlib.import_module("tests.test_authoring")
+        reconf_doc = ". x=1  from=sa\n. x!=1  from=sa\n: resolve x  was=C  now=T  from=1,2  why=ok\n. x!=2  from=sb"
+        ok_conf, probs_conf = ta.conforms(reconf_doc)
+        self.assertFalse(ok_conf)
+        self.assertTrue(any("'x'" in p for p in probs_conf), probs_conf)
+
+    def test_b9_to_b14_and_audit_closures(self):
+        """Regression suite for v3 audit blockers B9-B14 and N1-N5 (#389/#395)."""
+        import importlib
+        c_line = ". x=v^C  from=s\n"
+        q_pre = ": ?q  hint=h\n"
+
+        # B9: contradictory rail suffixes on '!=' refutations fail parser, gates, closure, and Session.merge:
+        for b9_doc, exp_b9 in (
+            (". x=v  from=s\n. x!=v^T  from=1", {"G7"}),
+            (". x=v  from=s\n. x!=v^U  from=1", {"G7"}),
+            (". x=v  from=s\n. x!=v^C  from=1", {"G3", "G7"}),
+            (q_pre + "! obstruction q  note!=bad^T  from=1", {"G4", "G7"}),
+        ):
+            self.assertFalse(K.validate_wcy(K._parse_flat_wcy(b9_doc)).valid, b9_doc)
+            res_b9 = gates.run_gates(b9_doc, "meta")
+            self.assertFalse(res_b9["all_pass"], b9_doc)
+            self.assertTrue(exp_b9.issubset(set(res_b9["failed"])), (b9_doc, res_b9["failed"]))
+            with self.assertRaises(K.KernelError) as cm_b9:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b9_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b9.exception.code, K.E_BAD_OP, b9_doc)
+        # Quoted literal ending in ^T inside != keeps value='v^T' and rail='F':
+        b9_quoted = '. x=v  from=s\n. x!="v^T"  from=1\n: resolve x  was=C  now=T  from=1,2  why=ok'
+        self.assertTrue(gates.run_gates(b9_quoted, "meta")["all_pass"])
+
+        # B10: mid-token quote smuggling and odd quotes fail G3/G4/G6/G7/validate/Session while valid syntax stays allowed:
+        b10_obs = q_pre + '! obstruction q note=h" note=bad^F from=99 note="h'
+        self.assertFalse(K.is_valid_closure_record(gates.parsed_lines(b10_obs)[-1], valid_line_nums={1, 2}, sec_lo=1))
+        for b10_doc, req_b10, check_g3 in (
+            (b10_obs, {"G4", "G6", "G7"}, False),
+            (c_line + '! obstruction x note=h" note=bad^F from=1 note="h', {"G3", "G6", "G7"}, True),
+            ('. note="h x=none', {"G3", "G6", "G7"}, True),
+            (". x=v^C  from=s\n: resolve x  was=C  now=T  from=1  why=ok\n. note=\"h x!=v", {"G3", "G6", "G7"}, True),
+        ):
+            res_b10 = gates.run_gates(b10_doc, "meta")
+            self.assertTrue(req_b10.issubset(set(res_b10["failed"])), (b10_doc, res_b10["failed"]))
+            if check_g3:
+                self.assertFalse(gates.g3_con_discipline(b10_doc, "meta")[0], b10_doc)
+            with self.assertRaises(K.KernelError) as cm_b10:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b10_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b10.exception.code, K.E_BAD_OP, b10_doc)
+        # Valid compound quoted compounds & whole literals preserved cleanly:
+        for b10_ok in (
+            '. x="h"  from=s',
+            '. "but_for"_test_insufficient  from=s',
+            '. note="a^T"^F  from=s\n: resolve note  was=F  now=T  from=1  why=ok',
+            ': 2 그녀는 "오빠, 돌아와요"라고 속삭였다.',
+        ):
+            self.assertFalse(any(K.has_malformed_quotes(ln) for ln in gates.parsed_lines(b10_ok)), b10_ok)
+
+        # B11: Cf normalization strips at most ONE unquoted rail suffix (matching parser):
+        for b11_plain, b11_cf, exp_fail_b11 in (
+            (c_line + ": resolve x was=C^F^T now=T from=1 why=ok", c_line + ": resolve x was=C^F^T\u200b now=T from=1 why=ok", {"G3", "G5"}),
+            (c_line + ": resolve x was=C now=T^F^T from=1 why=ok", c_line + ": resolve x was=C now=T^F^T\u200b from=1 why=ok", {"G3", "G5"}),
+            (c_line + ": resolve x was=C now=T from=1 why=ok lvl=1^F^T", c_line + ": resolve x was=C now=T from=1 why=ok lvl=1^F^T\u200b", {"G3", "G5"}),
+            (c_line + "! obstruction x^F^T", c_line + "! obstruction x^F^T\u200b", {"G3"}),
+            (q_pre + "! warning target=q^F^T", q_pre + "! warning target=q^F^T\u200b", {"G4"}),
+        ):
+            self.assertEqual(gates.run_gates(b11_cf, "meta")["failed"], gates.run_gates(b11_plain, "meta")["failed"], b11_cf)
+            self.assertTrue(exp_fail_b11.issubset(set(gates.run_gates(b11_cf, "meta")["failed"])), b11_cf)
+
+        # B12: has_valid_void_hint enforces conf/conf_range/reserved-key checks:
+        for b12_hint_line in (
+            ": ?q hint=h conf=0.9^U",
+            ": ?q hint=h conf_range=0..1^U",
+            ": ?q hint=h conf_range=2..1",
+            ": ?q hint=h conf=2",
+            ": ?q hint=h from\t=99",
+        ):
+            ln_b12 = gates.parsed_lines(b12_hint_line)[0]
+            self.assertFalse(K.has_valid_void_hint(ln_b12), b12_hint_line)
+            self.assertIn("G4", gates.run_gates(b12_hint_line + "\n! unresolved q", "meta")["failed"], b12_hint_line)
+        self.assertTrue(K.has_valid_void_hint(gates.parsed_lines(": ?q hint=h conf_range=0.4..0.8")[0]))
+
+        # B13: shared structural checks apply uniformly across all G4 tail-! fallback paths:
+        for b13_end in (
+            "! unresolved q conf\t=",
+            "! unresolved q from\t=",
+            "! unresolved q __backref__=z",
+            '! obstruction target=q lvl="1"',
+            '! obstruction target=q lvl=\u200b\t"1"',
+        ):
+            b13_doc = q_pre + b13_end
+            self.assertIn("G4", gates.run_gates(b13_doc, "meta")["failed"], b13_doc)
+            with self.assertRaises(K.KernelError) as cm_b13:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b13_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b13.exception.code, K.E_BAD_OP, b13_doc)
+
+        # B14: reserved-key whitespace caught across G7/G9 and Session.merge, while ?conf_range void remains valid:
+        for b14_doc, exp_b14 in (
+            (". x=v^U  from=s\n. x!=v from\t=99", {"G7", "G9"}),
+            (". x=v^U  from=s\n. x!=v fr\u200bom\t=99", {"G7", "G9"}),
+            (". x=v  conf\t=0.9^F  from=s", {"G7"}),
+            (". x=v  co\u200bnf\t=0.9^F  from=s", {"G7"}),
+        ):
+            res_b14 = gates.run_gates(b14_doc, "meta")
+            self.assertTrue(exp_b14.issubset(set(res_b14["failed"])), (b14_doc, res_b14["failed"]))
+            with self.assertRaises(K.KernelError) as cm_b14:
+                K.Session(kind="b1").apply({"op": "merge", "doc_a": b14_doc, "doc_b": ". y=v  from=sb"})
+            self.assertEqual(cm_b14.exception.code, K.E_BAD_OP, b14_doc)
+        void_conf_ok = ": ?conf_range  hint=reconsider  conf_range=0.4..0.6\n! obstruction conf_range  note=ok"
+        self.assertEqual(gates.run_gates(void_conf_ok, "meta")["failed"], [])
+
+        # N3/N5 (#389): conforms() oracle parity + _closure_record_local_ok length guard:
+        ta = importlib.import_module("tests.test_authoring")
+        self.assertTrue(ta.conforms(c_line + "! obstruction x  from=1\n. x=v^U  from=s")[0])
+        self.assertFalse(ta.conforms(c_line + "! obstruction x  from=1\n. x^C  from=s")[0])
+        self.assertFalse(ta.conforms(c_line + ": resolve x  was=C  now=T  from=1  why=ok^C")[0])
+        self.assertFalse(ta.conforms(c_line + "! obstruction x  bad^F")[0])
+        self.assertFalse(ta.conforms(". x=1  from=99")[0])
 
     def test_restated_question_after_obstruction_still_closes(self):
         s, _o1, q1 = self.base()
@@ -3984,7 +4721,7 @@ class TestG6SingleChokepointAndContracts(unittest.TestCase):
             self.assertFalse(gates.g4_void_cycle(bad_cf_tail, "meta")[0], bad_cf_tail)
         for bad_cf_res in (
             ": ?q  hint=h\n: resolve q^\u200bF  was=U  now=T  from=1  why=ok",
-            ": ?q  hint=h\n: res\u200bolve^T^U q  was=U  now=T  from=1  why=ok",
+            ": ?q  hint=h\n: res\u200bolve^\u200bU q  was=U  now=T  from=1  why=ok",
         ):
             self.assertFalse(gates.g4_void_cycle(bad_cf_res, "meta")[0], bad_cf_res)
             self.assertFalse(gates.g5_resolve_integrity(bad_cf_res, "meta")[0], bad_cf_res)
@@ -3993,6 +4730,11 @@ class TestG6SingleChokepointAndContracts(unittest.TestCase):
                 {"op": "merge", "doc_a": f"{bad_cf_res}\n. a=1  from=sa", "doc_b": ". b=2  from=sb"},
                 K.E_BAD_OP,
             )
+        # Multi-suffix Cf canonicalization matches single-suffix parser behavior on directive keywords too (B11 parity):
+        cf_stacked_res = ": ?q  hint=h\n: res\u200bolve^T^U q  was=U  now=T  from=1  why=ok"
+        plain_stacked_res = ": ?q  hint=h\n: resolve^T^U q  was=U  now=T  from=1  why=ok"
+        self.assertEqual(gates.run_gates(cf_stacked_res, "meta")["failed"], gates.run_gates(plain_stacked_res, "meta")["failed"])
+        self.assertIn("G4", gates.run_gates(cf_stacked_res, "meta")["failed"])
 
         # (4) Invalid/dangling numeric `from=` ref (`from=3,99`) pruned even when ambiguous tag definitions remain:
         ambig_dangling = ". x=red  from=sa\n. x=blue  from=sb\n. y=ok  from=sc\n: x=green  from=3,99"

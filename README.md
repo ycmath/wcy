@@ -6,7 +6,7 @@
 [![DOI (Dataset)](https://zenodo.org/badge/DOI/10.5281/zenodo.19068768.svg)](https://doi.org/10.5281/zenodo.19068768)
 [![DOI (Repository, v2)](https://zenodo.org/badge/DOI/10.5281/zenodo.21886552.svg)](https://doi.org/10.5281/zenodo.21886552)
 [![License: CC BY 4.0](https://img.shields.io/badge/License-CC%20BY%204.0-lightgrey.svg)](https://creativecommons.org/licenses/by/4.0/)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/)
+[![Python 3.11.4+](https://img.shields.io/badge/python-3.11.4+-blue.svg)](https://www.python.org/)
 
 > *The name is the grammar. The grammar encodes the capacity to not-know.*
 
@@ -118,10 +118,11 @@ is the entire audit obligation for this exchange.
 
 ## Authoring (optional)
 
-`wcy_author.py` writes conforming documents from an intent sequence. You state
+`wcy_author.py` (`v2.2.0`) writes conforming documents from an intent sequence. You state
 what you observed, asked and concluded; the kernel computes `was=`, compiles
-citations into line numbers, and refuses to close on an unsettled conflict or
-an unanswered question.
+citations into line numbers, and refuses to close on an unsettled conflict
+(including any post-closure re-conflict under `G3-RECONFLICT`) or an unanswered
+question.
 
 ```python
 from wcy_author import Session

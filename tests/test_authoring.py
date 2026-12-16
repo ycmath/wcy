@@ -28,6 +28,8 @@ from wcy_author import (  # noqa: E402
     E_BAD_ANCHOR, E_BAD_OP, E_NONCONSERVATIVE, E_NOT_OPEN, E_NULL_VALUE,
     E_OPEN_CON,
     E_OPEN_VOID, E_UNGROUNDED, ERROR_CODES, KernelError, Session,
+    _gate_rail_slots, canonical_evidence_line, has_malformed_quotes,
+    merge_source_bounds_by_line, record_con_onset, valid_closure_line_nums,
 )
 from wcy_merge import UNK, atom_for_rail, merge  # noqa: E402
 from wcy_parser import flatten, parse_wcy, validate  # noqa: E402
@@ -48,11 +50,13 @@ def conforms(text: str) -> tuple[bool, list[str]]:
     if not lines:
         return False, ["no parseable lines"]
     v = validate(lines)
-    if not getattr(v, "ok", True):
-        problems.append(f"validate: {getattr(v, 'errors', '')}")
+    if not v.valid:
+        problems.append(f"validate: {v.errors}")
 
     nums = {l.line_num for l in lines}
     for l in lines:
+        if has_malformed_quotes(l):
+            problems.append(f"line {l.line_num}: unbalanced or malformed double quotes")
         for ref in getattr(l, "from_refs", []) or []:
             if ref not in nums:
                 problems.append(f"line {l.line_num}: from={ref} is not a line")
@@ -61,16 +65,25 @@ def conforms(text: str) -> tuple[bool, list[str]]:
 
     state: dict[str, object] = {}
     closed: set[str] = set()
-    con: set[str] = set()
+    con_onsets: dict[str, int] = {}
+    con_closed: dict[str, int] = {}
     voids: set[str] = set()
-    for l in lines:
-        if l.kind in ("resolve", "obstruction") and l.record is not None:
-            if l.record.target:
-                closed.add(l.record.target)
+    iso_bounds = merge_source_bounds_by_line(text)
+    vc = valid_closure_line_nums(lines, iso_bounds=iso_bounds)
+    canon_lines = [canonical_evidence_line(l, strict_raw=True) for l in lines]
+    for l in canon_lines:
+        if l.line_num in vc and l.record is not None and l.record.target:
+            closed.add(l.record.target)
+            con_closed[l.record.target] = l.line_num
+        for tag_c, rail_c in _gate_rail_slots(l):
+            if rail_c == "C":
+                record_con_onset(con_onsets, con_closed, tag_c, l.line_num)
         if l.kind == "resolve" and l.record is not None:
             was = (l.record.was or "").upper()
             now = (l.record.now or "").upper()
             tgt = l.record.target
+            if l.line_num not in vc:
+                problems.append(f"line {l.line_num}: malformed resolve record")
             if now not in ("T", "F"):
                 problems.append(f"line {l.line_num}: now={now!r} not resolved")
             if was not in ("U", "C"):
@@ -78,22 +91,23 @@ def conforms(text: str) -> tuple[bool, list[str]]:
             if tgt and was and was != _rail(state.get(tgt)):
                 # the joined reading; the level-indexed one is also permitted
                 pass
-            if tgt:
+            if tgt and l.line_num in vc:
                 state[tgt] = atom_for_rail(now) if now in ("T", "F") else UNK
         elif l.kind == "normal" and l.phase in (".", ":"):
-            for s in l.slots:
-                if s.is_void or not s.key:
-                    continue
+            for tag_s, rail_s in _gate_rail_slots(l):
                 try:
-                    state[s.key] = merge(state.get(s.key, UNK),
-                                         atom_for_rail((s.rail or "T")))
+                    state[tag_s] = merge(state.get(tag_s, UNK),
+                                         atom_for_rail(rail_s))
                 except ValueError:
                     continue
-                if _rail(state.get(s.key)) == "C":
-                    con.add(s.key)
+                if rail_s in ("T", "F", "C") and _rail(state.get(tag_s)) == "C":
+                    record_con_onset(con_onsets, con_closed, tag_s, l.line_num)
         voids.update(getattr(l, "void_tags", []) or [])
 
-    for t in sorted(con - closed):
+    for t in sorted(
+        t_k for t_k, onset_k in con_onsets.items()
+        if (c_k := con_closed.get(t_k)) is None or c_k <= onset_k
+    ):
         problems.append(f"conflict on {t!r} never closed")
     for t in sorted(voids - closed):
         problems.append(f"query on {t!r} never closed")

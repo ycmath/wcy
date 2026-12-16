@@ -235,9 +235,9 @@ def _parse_slot(token: str, pos_index: int) -> WCYSlot | None:
     m = _REFUTE_RE.match(token)
     if m:
         key, val = m.group(1), m.group(2).strip()
-        val, rail = _split_rail(val)
+        val, _rail = _split_rail(val)
         return WCYSlot(key=key, value=_unquote(val), position=pos_index,
-                       rail=rail or 'F')
+                       rail='F')
 
     # tag=value
     m = _TAGVAL_RE.match(token)
@@ -705,6 +705,72 @@ class ValidationResult:
     stats: dict = field(default_factory=dict)
 
 
+def _surface_syntax_errors(line: WCYLine) -> list[str]:
+    """Validate surface quote placement, non-contradictory `!=` rails, and reserved bookkeeping keys."""
+    import unicodedata as _ud
+
+    errs: list[str] = []
+    if line.raw.count('"') % 2 != 0:
+        errs.append(f"Line {line.line_num}: unbalanced double quotes")
+        return errs
+
+    def _strip_cf_l(s: str) -> str:
+        return s.lstrip() if s.isascii() else "".join(c for c in s if _ud.category(c) != "Cf").lstrip()
+
+    def _strip_cf_w(s: str) -> str:
+        return _strip_cf_l(s).rstrip()
+
+    stripped = line.raw.strip(" \r\n")
+    l_i = 0
+    while l_i < len(stripped) and stripped[l_i].isspace():
+        l_i += 1
+    rest = stripped[l_i + 2 :].lstrip(" ") if len(stripped) - l_i >= 2 else ""
+    toks_raw: list[str] = []
+    cur: list[str] = []
+    in_q = False
+    for ch in rest:
+        if ch == '"':
+            in_q = not in_q
+            cur.append(ch)
+        elif ch in (" ", "|") and not in_q:
+            t_r = "".join(cur).lstrip()
+            if t_r:
+                toks_raw.append(t_r)
+            cur = []
+        else:
+            cur.append(ch)
+    t_r = "".join(cur).lstrip()
+    if t_r:
+        toks_raw.append(t_r)
+
+    for utok in toks_raw:
+        tok_l = _strip_cf_l(utok)
+        if re.match(r"^(?:from(?:\s+!?=|!=)|(?:conf|conf_range)\s+!?=)", tok_l):
+            errs.append(f"Line {line.line_num}: malformed reserved bookkeeping token {utok!r}")
+        tok_s = _strip_cf_w(utok)
+        if '"' in utok and any(ch.isspace() or ch == "|" for ch in utok.rstrip()):
+            m_kv = re.match(r"^(\w[\w\-\.]*)\s*(!?=)\s*(.+)$", tok_s, re.DOTALL)
+            if m_kv is not None:
+                rhs_q = m_kv.group(3).strip()
+                if '"' in rhs_q and re.match(r'^"[^"]*"(?:\^[TFUC])?$', rhs_q, re.DOTALL) is None:
+                    errs.append(f"Line {line.line_num}: malformed quoted field {utok!r}")
+            elif (
+                re.match(r'^"[^"]*"(?:\^[TFUC])?$', tok_s, re.DOTALL) is None
+                and re.match(r'^"[^"]*"[^\s=|^"]*$', tok_s, re.DOTALL) is None
+            ):
+                errs.append(f"Line {line.line_num}: malformed quoted token {utok!r}")
+        m_ref = re.match(r"^\w[\w\-\.]*\s*!=\s*(.+)$", tok_s, re.DOTALL)
+        if m_ref is not None:
+            rhs_ref = m_ref.group(1).strip()
+            if not _QUOTED_RE.match(rhs_ref):
+                m_r = _RAIL_RE.match(rhs_ref)
+                if m_r is not None and m_r.group(2) in ("T", "U", "C"):
+                    errs.append(
+                        f"Line {line.line_num}: refutation '!=' contradicts rail suffix ^{m_r.group(2)}"
+                    )
+    return errs
+
+
 def validate(lines: list[WCYLine]) -> ValidationResult:
     """
     Validate the structural correctness of a parsed WCY document.
@@ -723,6 +789,8 @@ def validate(lines: list[WCYLine]) -> ValidationResult:
     warnings: list[str] = []
 
     for line in flat:
+        errors.extend(_surface_syntax_errors(line))
+
         # validate from= references
         for ref in line.from_refs:
             if ref not in all_nums:
